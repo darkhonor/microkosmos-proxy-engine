@@ -211,6 +211,7 @@ pub(crate) async fn copy<C, U>(
     mut client: C,
     mut upstream: U,
     prefix_up: Bytes,
+    prefix_down: Bytes,
     bounds: &CopyBounds,
     mut revocation: Revocation,
     mut drain: DrainSignal,
@@ -222,9 +223,11 @@ where
     let start = Instant::now();
     let mut deadlines = Deadlines::new(start, bounds.idle, bounds.stall, bounds.lifetime);
     let mut up = Leg::new(Direction::Up, End::Client, prefix_up, bounds.buffer);
-    let mut down = Leg::new(Direction::Down, End::Upstream, Bytes::new(), bounds.buffer);
-    if !up.held().is_empty() {
-        deadlines.waiting(Direction::Up, start);
+    let mut down = Leg::new(Direction::Down, End::Upstream, prefix_down, bounds.buffer);
+    for leg in [&up, &down] {
+        if !leg.held().is_empty() {
+            deadlines.waiting(leg.dir, start);
+        }
     }
     let mut armed = rearm_at(deadlines.next(), start);
     let mut sleep = pin!(sleep_until(armed));
@@ -338,7 +341,12 @@ mod tests {
         drain: Drain,
     }
 
-    fn start<C, U>(client: C, upstream: U, prefix: &'static [u8], bounds: CopyBounds) -> Running
+    fn start<C, U>(
+        client: C,
+        upstream: U,
+        prefixes: (&'static [u8], &'static [u8]),
+        bounds: CopyBounds,
+    ) -> Running
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -350,7 +358,8 @@ mod tests {
             copy(
                 client,
                 upstream,
-                Bytes::from_static(prefix),
+                Bytes::from_static(prefixes.0),
+                Bytes::from_static(prefixes.1),
                 &bounds,
                 rev,
                 signal,
@@ -371,12 +380,20 @@ mod tests {
     }
 
     fn pipes(capacity: usize, prefix: &'static [u8], bounds: CopyBounds) -> Pipes {
+        pipes_with(capacity, (prefix, b""), bounds)
+    }
+
+    fn pipes_with(
+        capacity: usize,
+        prefixes: (&'static [u8], &'static [u8]),
+        bounds: CopyBounds,
+    ) -> Pipes {
         let (client, client_end) = duplex(capacity);
         let (upstream_end, origin) = duplex(capacity);
         Pipes {
             client,
             origin,
-            running: start(client_end, upstream_end, prefix, bounds),
+            running: start(client_end, upstream_end, prefixes, bounds),
         }
     }
 
@@ -442,6 +459,43 @@ mod tests {
             assert_eq!((out.bytes_up, out.bytes_down), (6, 0));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn the_down_prefix_reaches_the_client_first_and_is_counted() {
+        bounded(async {
+            let Pipes {
+                mut client,
+                mut origin,
+                running,
+            } = pipes_with(64 * 1024, (b"UP", b"DOWN"), bounds(4096));
+            origin.write_all(b"xyz").await.unwrap();
+            origin.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"DOWNxyz");
+            client.shutdown().await.unwrap();
+            origin.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"DOWNxyzUP");
+            let out = running.copy.await.unwrap();
+            assert_eq!(out.reason, CloseReason::Done);
+            assert_eq!((out.bytes_up, out.bytes_down), (2, 7));
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_down_prefix_the_client_never_reads_stalls() {
+        const BIG: &[u8] = &[7u8; 4096];
+        let t0 = Instant::now();
+        let Pipes {
+            client: _client,
+            origin: _origin,
+            running,
+        } = pipes_with(1024, (b"", BIG), bounds(512));
+        let out = running.copy.await.unwrap();
+        assert_eq!(out.reason, CloseReason::Stall(Direction::Down));
+        within(t0.elapsed(), STALL);
     }
 
     #[tokio::test]
@@ -746,7 +800,7 @@ mod tests {
                     inner: upstream_end,
                     largest: largest.clone(),
                 },
-                b"",
+                (b"", b""),
                 bounds(BUFFER),
             );
             let up = tokio::spawn(async move {
@@ -850,7 +904,7 @@ mod tests {
         let running = start(
             wrap(client_end, mine),
             wrap(upstream_end, !mine),
-            b"",
+            (b"", b""),
             bounds(512),
         );
         let out = running.copy.await.unwrap();
@@ -934,7 +988,7 @@ mod tests {
                 inner: upstream_end,
                 faults,
             },
-            b"",
+            (b"", b""),
             bounds(512),
         );
         assert_eq!(running.copy.await.unwrap().reason, CloseReason::Idle);
@@ -956,7 +1010,7 @@ mod tests {
     async fn bytes_written_before_an_error_are_counted() {
         let (mut client, client_end) = duplex(1024);
         let (upstream_end, mut origin) = duplex(1024);
-        let running = start(client_end, upstream_end, b"PRE", bounds(512));
+        let running = start(client_end, upstream_end, (b"PRE", b""), bounds(512));
         let mut got = [0u8; 3];
         origin.read_exact(&mut got).await.unwrap();
         client.write_all(b"xy").await.unwrap();
@@ -977,7 +1031,7 @@ mod tests {
         let running = start(
             client_end,
             BufWriter::with_capacity(64 * 1024, upstream_end),
-            b"",
+            (b"", b""),
             bounds(512),
         );
         client.write_all(b"hello").await.unwrap();
@@ -1035,7 +1089,7 @@ mod tests {
             Unflushable {
                 inner: upstream_end,
             },
-            b"",
+            (b"", b""),
             bounds(512),
         );
         client.write_all(b"x").await.unwrap();

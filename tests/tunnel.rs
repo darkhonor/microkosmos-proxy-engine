@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use common::*;
 use http::StatusCode;
 use microkosmos_proxy_engine::{
-    Admission, CapacityKey, CloseReason, CountingCaps, Decision, EventKind, PublicOnly,
-    RequestKind, Revocation, Route, RouteKind, Screen, Stage, Ticket, UpstreamId,
+    CloseReason, CountingCaps, Decision, EventKind, PublicOnly, RequestKind, RouteKind, Screen,
+    Stage, Ticket,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -554,29 +554,6 @@ async fn refused_forward_method_is_405() {
         Some((Stage::Method, Some(405), "method refused"))
     );
     assert!(h.policy.seen().is_empty());
-}
-
-#[tokio::test]
-async fn a_chain_route_is_502_until_supported() {
-    let h = harness(Opts {
-        policy: ScriptedPolicy::new(vec![Decision::Admit(Admission {
-            ticket: Ticket::new("t"),
-            capacity_key: CapacityKey::new("k"),
-            revocation: Revocation::never(),
-            route: Route::Chain(UpstreamId(0)),
-        })]),
-        ..Opts::default()
-    })
-    .await;
-    let (code, _) = refused_with(&h, connect_head("x.test:443", "").as_bytes()).await;
-    assert_eq!(code, 502);
-    let e = h.audit.wait_refused().await;
-    assert_eq!(
-        refused(&e),
-        Some((Stage::Chain, Some(502), "chained routes are not supported"))
-    );
-    assert_eq!(h.resolver.calls(), 0);
-    wait_until("slot released", || h.capacity.admitted() == 0).await;
 }
 
 #[tokio::test]

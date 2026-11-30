@@ -22,13 +22,13 @@ socket2 = "0.6"
 zeroize = "1"
 base64 = "0.22"
 libc = "0.2"
-httparse = { version = "1", optional = true }
+httparse = "1"
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
 
 [features]
-fuzzing = ["dep:httparse"]
+fuzzing = []
 
 [lints.rust]
 missing_docs = "deny"

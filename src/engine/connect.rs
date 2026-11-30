@@ -1,14 +1,21 @@
-//! The direct connect stage: literal or resolve, loop guard, screen, connect.
+//! The connect stage: literal or resolve, loop guard, screen, connect; and the chained `CONNECT` handshake.
 
 use std::net::{IpAddr, SocketAddr};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use bytes::Bytes;
 use http::StatusCode;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 use super::ConnCtx;
+use crate::config::UpstreamProxy;
 use crate::event::Stage;
-use crate::seams::Ticket;
+use crate::seams::{Hop, Route, Ticket};
+use crate::Credential;
 
 pub(crate) struct Refusal {
     pub status: StatusCode,
@@ -34,15 +41,30 @@ fn is_loop(target: SocketAddr, local: Option<SocketAddr>) -> bool {
         && (ip == local.ip().to_canonical() || ip.is_loopback() || ip.is_unspecified())
 }
 
-pub(crate) async fn direct(
+/// Connects for `route`: to the target on a direct route, or to the upstream proxy on a chained one.
+pub(crate) async fn open<'a>(
+    route: &Route,
     host: &str,
     port: u16,
     ticket: &Ticket,
-    ctx: &ConnCtx,
-) -> Result<TcpStream, Refusal> {
+    ctx: &'a ConnCtx,
+) -> Result<(TcpStream, Option<&'a UpstreamProxy>), Refusal> {
+    let (host, port, screen, proxy) = match route {
+        Route::Direct => (host, port, Some(ticket), None),
+        Route::Chain(id) => {
+            let Some(proxy) = ctx.config.upstreams().get(id.0) else {
+                return Err(refusal(
+                    StatusCode::BAD_GATEWAY,
+                    Stage::Chain,
+                    "no such upstream",
+                ));
+            };
+            (proxy.host.as_str(), proxy.port, None, Some(proxy))
+        }
+    };
     let bound = ctx.config.bounds().connect;
-    match timeout(bound, attempt(host, port, ticket, ctx)).await {
-        Ok(result) => result,
+    match timeout(bound, attempt(host, port, screen, ctx)).await {
+        Ok(result) => result.map(|stream| (stream, proxy)),
         Err(_) => Err(refusal(
             StatusCode::GATEWAY_TIMEOUT,
             Stage::Connect,
@@ -51,10 +73,11 @@ pub(crate) async fn direct(
     }
 }
 
+/// Resolves `host` unless it is a literal, refuses the listener, screens for `screen`'s ticket if given, and connects.
 async fn attempt(
     host: &str,
     port: u16,
-    ticket: &Ticket,
+    screen: Option<&Ticket>,
     ctx: &ConnCtx,
 ) -> Result<TcpStream, Refusal> {
     ctx.progress.reached(Stage::Connect);
@@ -87,10 +110,10 @@ async fn attempt(
     for ip in candidates {
         let addr = SocketAddr::new(ip, port);
         ctx.progress.reached(Stage::Screen);
-        let verdict = if is_loop(addr, local) {
-            Err("loop".to_owned())
-        } else {
-            ctx.seams.screen.check(ticket, host, ip)
+        let verdict = match screen {
+            _ if is_loop(addr, local) => Err("loop".to_owned()),
+            Some(ticket) => ctx.seams.screen.check(ticket, host, ip),
+            None => Ok(()),
         };
         if let Err(reason) = verdict {
             first_refusal.get_or_insert(reason);
@@ -119,9 +142,205 @@ async fn attempt(
     }
 }
 
+/// `host:port`, with an IPv6 host in brackets.
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+const PROXY_AUTHORIZATION: &[u8] = b"Proxy-Authorization: ";
+
+/// `Basic <base64(user:password)>` in a buffer sized once, so the secret is never copied by a reallocation.
+pub(crate) fn basic(user: &str, password: &Credential) -> Option<Zeroizing<Vec<u8>>> {
+    let secret = password.expose();
+    let mut plain = Zeroizing::new(Vec::with_capacity(user.len() + 1 + secret.len()));
+    plain.extend_from_slice(user.as_bytes());
+    plain.push(b':');
+    plain.extend_from_slice(secret);
+    let encoded_len = base64::encoded_len(plain.len(), true)?;
+    let mut value = Zeroizing::new(vec![0u8; 6 + encoded_len]);
+    value[..6].copy_from_slice(b"Basic ");
+    STANDARD.encode_slice(&*plain, &mut value[6..]).ok()?;
+    Some(value)
+}
+
+/// The raw `CONNECT` head for `authority`, Basic value included, in one buffer sized once.
+fn connect_head(
+    authority: &str,
+    hop: &dyn Hop,
+    ticket: &Ticket,
+    upstream: &UpstreamProxy,
+) -> Zeroizing<Vec<u8>> {
+    let mut open = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").into_bytes();
+    let mut field = |name: &[u8], value: &[u8]| {
+        open.extend_from_slice(name);
+        open.extend_from_slice(b": ");
+        open.extend_from_slice(value);
+        open.extend_from_slice(b"\r\n");
+    };
+    field(b"Via", hop.via().as_bytes());
+    if let Some(value) = hop.forwarded_for() {
+        field(b"Forwarded", value.as_bytes());
+    }
+    if let Some((name, value)) = hop.attribution(ticket) {
+        field(name.as_str().as_bytes(), value.as_bytes());
+    }
+    let credential = upstream
+        .basic
+        .as_ref()
+        .and_then(|(user, password)| basic(user, password));
+    let secret_len = credential
+        .as_ref()
+        .map_or(0, |c| PROXY_AUTHORIZATION.len() + c.len() + 2);
+    let mut head = Zeroizing::new(Vec::with_capacity(open.len() + secret_len + 2));
+    head.extend_from_slice(&open);
+    if let Some(credential) = credential {
+        head.extend_from_slice(PROXY_AUTHORIZATION);
+        head.extend_from_slice(&credential);
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// Asks the upstream proxy for a tunnel to `host`:`port` under `chain`; the bytes it sent past its head.
+pub(crate) async fn chain_tunnel(
+    upstream: &mut TcpStream,
+    proxy: &UpstreamProxy,
+    host: &str,
+    port: u16,
+    ticket: &Ticket,
+    ctx: &ConnCtx,
+) -> Result<Bytes, Refusal> {
+    ctx.progress.reached(Stage::Chain);
+    let b = ctx.config.bounds();
+    let head = connect_head(
+        &authority(host, port),
+        ctx.seams.hop.as_ref(),
+        ticket,
+        proxy,
+    );
+    let exchange = async {
+        upstream
+            .write_all(&head)
+            .await
+            .map_err(|_| chain_refusal("upstream proxy closed"))?;
+        drop(head);
+        reply(upstream, b.head_max_bytes, b.head_max_count).await
+    };
+    match timeout(b.chain, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err(refusal(
+            StatusCode::GATEWAY_TIMEOUT,
+            Stage::Chain,
+            "upstream proxy timed out",
+        )),
+    }
+}
+
+fn chain_refusal(reason: &str) -> Refusal {
+    refusal(StatusCode::BAD_GATEWAY, Stage::Chain, reason)
+}
+
+/// Reads the upstream proxy's reply head into at most `max` bytes; a `2xx` gives what followed it.
+async fn reply(upstream: &mut TcpStream, max: usize, max_headers: usize) -> Result<Bytes, Refusal> {
+    let mut buf = vec![0u8; max];
+    let mut filled = 0;
+    loop {
+        if filled == max {
+            return Err(chain_refusal("upstream proxy head too large"));
+        }
+        let n = match upstream.read(&mut buf[filled..]).await {
+            Ok(0) | Err(_) => return Err(chain_refusal("upstream proxy closed")),
+            Ok(n) => n,
+        };
+        filled += n;
+        match status(&buf[..filled], max_headers) {
+            Ok(None) => {}
+            Ok(Some((200..=299, len))) => return Ok(Bytes::copy_from_slice(&buf[len..filled])),
+            Ok(Some(_)) => return Err(chain_refusal("upstream proxy refused")),
+            Err(httparse::Error::TooManyHeaders) => {
+                return Err(chain_refusal("upstream proxy head too large"))
+            }
+            Err(_) => return Err(chain_refusal("upstream proxy head invalid")),
+        }
+    }
+}
+
+/// A complete response head's status and length; `None` while it is partial.
+fn status(bytes: &[u8], max_headers: usize) -> Result<Option<(u16, usize)>, httparse::Error> {
+    let mut headers = vec![httparse::EMPTY_HEADER; max_headers];
+    let mut response = httparse::Response::new(&mut headers);
+    Ok(match response.parse(bytes)? {
+        httparse::Status::Complete(len) => response.code.map(|code| (code, len)),
+        httparse::Status::Partial => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestHop;
+
+    impl Hop for TestHop {
+        fn via(&self) -> http::HeaderValue {
+            http::HeaderValue::from_static("1.1 e")
+        }
+
+        fn forwarded_for(&self) -> Option<http::HeaderValue> {
+            Some(http::HeaderValue::from_static("for=a"))
+        }
+
+        fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
+            Some((
+                http::HeaderName::from_static("x-t"),
+                http::HeaderValue::from_str(ticket.as_str()).ok()?,
+            ))
+        }
+    }
+
+    #[test]
+    fn authorities_bracket_ipv6() {
+        assert_eq!(authority("a.test", 443), "a.test:443");
+        assert_eq!(authority("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(authority("192.0.2.1", 1), "192.0.2.1:1");
+    }
+
+    #[test]
+    fn the_connect_head_is_built_in_one_unreallocated_buffer() {
+        let mut up = UpstreamProxy {
+            host: "p".into(),
+            port: 1,
+            basic: Some(("up".into(), Credential::new(b"pw".to_vec()))),
+        };
+        let head = connect_head("a.test:443", &TestHop, &Ticket::new("t1"), &up);
+        assert_eq!(
+            &head[..],
+            &b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nVia: 1.1 e\r\nForwarded: for=a\r\nx-t: t1\r\nProxy-Authorization: Basic dXA6cHc=\r\n\r\n"[..]
+        );
+        assert_eq!(head.capacity(), head.len());
+        up.basic = None;
+        let head = connect_head("a.test:443", &TestHop, &Ticket::new("t1"), &up);
+        assert!(head.ends_with(b"x-t: t1\r\n\r\n"));
+        assert_eq!(head.capacity(), head.len());
+    }
+
+    #[test]
+    fn basic_is_sized_once() {
+        for (user, pw, want) in [
+            ("up", &b"pw"[..], "Basic dXA6cHc="),
+            ("", b"", "Basic Og=="),
+            ("u", b"p:w\xff", "Basic dTpwOnf/"),
+        ] {
+            let v = basic(user, &Credential::new(pw.to_vec())).unwrap();
+            assert_eq!(&v[..], want.as_bytes(), "{user}");
+            assert_eq!(v.capacity(), v.len());
+        }
+    }
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()

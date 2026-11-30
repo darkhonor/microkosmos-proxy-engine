@@ -11,7 +11,7 @@ use std::time::Duration;
 use microkosmos_proxy_engine::{
     Admission, Audit, Bounds, BoxFuture, CapacityKey, CountingCapacity, CountingCaps, Decision,
     Engine, EngineConfig, Event, EventKind, Hop, Policy, ProxyRequest, PublicOnly, RequestKind,
-    Resolver, Revocation, Route, Screen, Seams, TcpAcceptor, Ticket,
+    Resolver, Revocation, Route, Screen, Seams, TcpAcceptor, Ticket, UpstreamProxy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -164,6 +164,7 @@ pub struct FixedResolver {
     pub answers: Mutex<VecDeque<Vec<IpAddr>>>,
     pub calls: AtomicUsize,
     pub delay: Option<Duration>,
+    pub panic_on: Option<String>,
 }
 
 impl FixedResolver {
@@ -192,6 +193,9 @@ impl FixedResolver {
 impl Resolver for FixedResolver {
     fn resolve<'a>(&'a self, host: &'a str, _port: u16) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
         Box::pin(async move {
+            if self.panic_on.as_deref() == Some(host) {
+                panic!("resolver asked for {host}");
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(d) = self.delay {
                 tokio::time::sleep(d).await;
@@ -235,6 +239,26 @@ impl Hop for TestHop {
     }
 }
 
+/// A `Hop` whose chained headers are all present: `Forwarded: for=192.0.2.9` and `x-invocation: <ticket>`.
+pub struct ChainHop;
+
+impl Hop for ChainHop {
+    fn via(&self) -> http::HeaderValue {
+        http::HeaderValue::from_static("1.1 test")
+    }
+
+    fn forwarded_for(&self) -> Option<http::HeaderValue> {
+        Some(http::HeaderValue::from_static("for=192.0.2.9"))
+    }
+
+    fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
+        Some((
+            http::HeaderName::from_static("x-invocation"),
+            http::HeaderValue::from_str(ticket.as_str()).ok()?,
+        ))
+    }
+}
+
 pub fn loopback() -> IpAddr {
     IpAddr::from([127, 0, 0, 1])
 }
@@ -265,6 +289,8 @@ pub struct Opts {
     pub screen: Arc<dyn Screen>,
     pub caps: CountingCaps,
     pub refused: Vec<http::Method>,
+    pub upstreams: Vec<UpstreamProxy>,
+    pub hop: Arc<dyn Hop>,
 }
 
 impl Default for Opts {
@@ -281,6 +307,8 @@ impl Default for Opts {
                 per_key: 1000,
             },
             refused: vec![http::Method::TRACE],
+            upstreams: Vec::new(),
+            hop: Arc::new(TestHop),
         }
     }
 }
@@ -308,7 +336,7 @@ pub fn engine(
     let policy = Arc::new(opts.policy);
     let resolver = Arc::new(opts.resolver);
     let capacity = CountingCapacity::new(opts.caps);
-    let config = EngineConfig::new(opts.bounds, Vec::new(), opts.refused).unwrap();
+    let config = EngineConfig::new(opts.bounds, opts.upstreams, opts.refused).unwrap();
     let engine = Engine::new(
         config,
         Seams {
@@ -317,14 +345,20 @@ pub fn engine(
             resolver: resolver.clone(),
             screen: opts.screen,
             audit: audit.clone(),
-            hop: Arc::new(TestHop),
+            hop: opts.hop,
         },
     );
     (engine, audit, policy, resolver, capacity)
 }
 
 pub async fn start(engine: &Engine) -> (SocketAddr, JoinHandle<io::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_on(engine, TcpListener::bind("127.0.0.1:0").await.unwrap())
+}
+
+pub fn start_on(
+    engine: &Engine,
+    listener: TcpListener,
+) -> (SocketAddr, JoinHandle<io::Result<()>>) {
     let addr = listener.local_addr().unwrap();
     let engine = engine.clone();
     let serve = tokio::spawn(async move { engine.serve(TcpAcceptor::new(listener, None)).await });
@@ -434,4 +468,101 @@ pub fn refused(e: &Event) -> Option<(microkosmos_proxy_engine::Stage, Option<u16
         } => Some((*stage, status.map(|s| s.as_u16()), reason.as_str())),
         _ => None,
     }
+}
+
+/// What a scripted upstream proxy does after reading a request head.
+#[derive(Clone)]
+pub enum Upstream {
+    /// Writes these bytes, then echoes everything it reads.
+    Tunnel(&'static [u8]),
+    /// Writes these bytes after every head, keeping the connection for the next head.
+    Answer(&'static [u8]),
+    /// Writes these bytes and holds the connection without reading further.
+    Raw(Vec<u8>),
+    /// Answers nothing and holds the connection.
+    Silent,
+    /// Closes the connection.
+    Close,
+}
+
+/// An upstream proxy on 127.0.0.1 that reports every head it reads and follows `script`.
+pub async fn upstream_proxy(
+    script: Upstream,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let tx = tx.clone();
+            let script = script.clone();
+            tokio::spawn(async move {
+                loop {
+                    let head = read_head(&mut s).await;
+                    if head.is_empty() {
+                        return;
+                    }
+                    let _ = tx.send(head);
+                    match &script {
+                        Upstream::Tunnel(reply) => {
+                            if s.write_all(reply).await.is_ok() {
+                                let (mut r, mut w) = s.split();
+                                let _ = tokio::io::copy(&mut r, &mut w).await;
+                                let _ = w.shutdown().await;
+                            }
+                            return;
+                        }
+                        Upstream::Answer(reply) => {
+                            if s.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                        Upstream::Raw(bytes) => {
+                            let _ = s.write_all(bytes).await;
+                            tokio::time::sleep(WAIT).await;
+                            return;
+                        }
+                        Upstream::Silent => {
+                            tokio::time::sleep(WAIT).await;
+                            return;
+                        }
+                        Upstream::Close => return,
+                    }
+                }
+            });
+        }
+    });
+    (addr, rx)
+}
+
+pub fn upstream_at(addr: SocketAddr, basic: Option<(&str, &[u8])>) -> UpstreamProxy {
+    UpstreamProxy {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        basic: basic.map(|(u, p)| {
+            (
+                u.to_owned(),
+                microkosmos_proxy_engine::Credential::new(p.to_vec()),
+            )
+        }),
+    }
+}
+
+pub fn admit_chain(ticket: &str, id: usize) -> Decision {
+    Decision::Admit(Admission {
+        ticket: Ticket::new(ticket),
+        capacity_key: CapacityKey::new("key"),
+        revocation: Revocation::never(),
+        route: Route::Chain(microkosmos_proxy_engine::UpstreamId(id)),
+    })
+}
+
+/// Every value of header `name` in `head`.
+pub fn header_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
+    head.lines()
+        .filter_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+        .collect()
 }

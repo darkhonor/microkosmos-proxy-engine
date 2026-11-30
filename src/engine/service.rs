@@ -30,7 +30,7 @@ use crate::discipline::{rearm_at, Slot};
 use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
 use crate::revocation::{Revocation, RevokeReason};
 use crate::seams::{
-    decode_basic, Admission, CapacityKey, Decision, ProxyRequest, RequestKind, Route, Ticket,
+    decode_basic, Admission, CapacityKey, Decision, ProxyRequest, RequestKind, Ticket,
 };
 use crate::tunnel::{self, expired, revoked, CopyBounds};
 
@@ -48,6 +48,7 @@ struct ConnState {
 struct Pending {
     upgrade: OnUpgrade,
     upstream: TcpStream,
+    prefix_down: Bytes,
     revocation: Revocation,
     _slot: Slot,
 }
@@ -475,12 +476,11 @@ async fn decide(
     }
 }
 
-/// Takes the admission's capacity slot; a chained route is refused until it is supported.
+/// Takes the admission's capacity slot.
 pub(crate) fn take_slot(
     ctx: &ConnCtx,
     ticket: Ticket,
     key: &CapacityKey,
-    route: &Route,
 ) -> Result<Slot, Box<Response<Body>>> {
     ctx.progress.set_ticket(ticket);
     ctx.progress.reached(Stage::Capacity);
@@ -492,14 +492,6 @@ pub(crate) fn take_slot(
             "over capacity",
         )));
     };
-    if let Route::Chain(_) = route {
-        return Err(Box::new(refuse(
-            ctx,
-            Stage::Chain,
-            StatusCode::BAD_GATEWAY,
-            "chained routes are not supported",
-        )));
-    }
     Ok(slot)
 }
 
@@ -538,22 +530,32 @@ async fn admitted(
         revocation,
         route,
     } = admission;
-    let slot = match take_slot(ctx, ticket.clone(), &capacity_key, &route) {
+    let slot = match take_slot(ctx, ticket.clone(), &capacity_key) {
         Ok(slot) => slot,
         Err(resp) => return *resp,
     };
-    let upstream = match connect::direct(host, port, &ticket, ctx).await {
-        Ok(upstream) => upstream,
+    let (mut upstream, chain) = match connect::open(&route, host, port, &ticket, ctx).await {
+        Ok(opened) => opened,
         Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),
+    };
+    let (prefix_down, route) = match chain {
+        None => (Bytes::new(), RouteKind::Direct),
+        Some(proxy) => {
+            match connect::chain_tunnel(&mut upstream, proxy, host, port, &ticket, ctx).await {
+                Ok(prefix) => (prefix, RouteKind::Chain),
+                Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),
+            }
+        }
     };
     ctx.progress.open();
     ctx.record(EventKind::Opened {
         kind: RequestKind::Tunnel,
-        route: RouteKind::Direct,
+        route,
     });
     *state.tunnel.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
         upgrade,
         upstream,
+        prefix_down,
         revocation,
         _slot: slot,
     });
@@ -570,6 +572,7 @@ where
     let Pending {
         upgrade,
         upstream,
+        prefix_down,
         revocation,
         _slot,
     } = pending;
@@ -610,6 +613,7 @@ where
         client,
         upstream,
         parts.read_buf,
+        prefix_down,
         &bounds,
         revocation,
         ctx.drain.clone(),

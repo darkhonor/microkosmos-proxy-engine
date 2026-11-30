@@ -8,7 +8,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, VIA};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, FORWARDED, HOST, PROXY_AUTHORIZATION,
+    TRANSFER_ENCODING, VIA,
+};
 use http::uri::PathAndQuery;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
@@ -25,13 +28,12 @@ use crate::config::Bounds;
 use crate::discipline::{Deadlines, Expiry, Slot};
 use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
 use crate::revocation::Revocation;
-use crate::seams::{Admission, Hop, RequestKind};
+use crate::seams::{Admission, Hop, RequestKind, Ticket};
 
 /// How the rewritten request names its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetForm {
     Origin,
-    #[allow(dead_code)]
     Absolute,
 }
 
@@ -66,21 +68,21 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, keep_length: bool) {
     }
 }
 
-fn host_value(host: &str, port: u16) -> Option<HeaderValue> {
+/// The `Host` spelling of `host`:`port`: IPv6 bracketed, port 80 omitted.
+fn host_text(host: &str, port: u16) -> String {
     let host = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_owned()
     };
-    let value = if port == 80 {
+    if port == 80 {
         host
     } else {
         format!("{host}:{port}")
-    };
-    HeaderValue::from_str(&value).ok()
+    }
 }
 
-fn origin_form(uri: &Uri) -> Uri {
+fn path_and_query(uri: &Uri) -> PathAndQuery {
     let path = Some(uri.path())
         .filter(|p| p.starts_with('/'))
         .unwrap_or("/");
@@ -88,29 +90,49 @@ fn origin_form(uri: &Uri) -> Uri {
         Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),
     };
-    PathAndQuery::try_from(pq)
-        .map(Uri::from)
-        .unwrap_or_else(|_| Uri::from_static("/"))
+    PathAndQuery::try_from(pq).unwrap_or_else(|_| PathAndQuery::from_static("/"))
 }
 
-/// Rewrites a forwarded request's head for the origin at `host`:`port`.
+/// The target as sent: origin form, or absolute form rebuilt from the canonical host and port.
+fn target(uri: &Uri, host: &str, port: u16, form: TargetForm) -> Uri {
+    let pq = path_and_query(uri);
+    let origin = Uri::from(pq.clone());
+    match form {
+        TargetForm::Origin => origin,
+        TargetForm::Absolute => Uri::builder()
+            .scheme("http")
+            .authority(host_text(host, port))
+            .path_and_query(pq)
+            .build()
+            .unwrap_or(origin),
+    }
+}
+
+/// Rewrites a forwarded request's head for `host`:`port`; `chain` carries the ticket on a chained route.
 pub(crate) fn rewrite_request(
     parts: &mut http::request::Parts,
     host: &str,
     port: u16,
     form: TargetForm,
     hop: &dyn Hop,
+    chain: Option<&Ticket>,
 ) {
-    if form == TargetForm::Origin {
-        parts.uri = origin_form(&parts.uri);
-    }
+    parts.uri = target(&parts.uri, host, port, form);
     parts.version = Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers, false);
     parts.headers.remove(HOST);
-    if let Some(value) = host_value(host, port) {
+    if let Ok(value) = HeaderValue::from_str(&host_text(host, port)) {
         parts.headers.insert(HOST, value);
     }
     parts.headers.append(VIA, hop.via());
+    if let Some(ticket) = chain {
+        if let Some(value) = hop.forwarded_for() {
+            parts.headers.append(FORWARDED, value);
+        }
+        if let Some((name, value)) = hop.attribution(ticket) {
+            parts.headers.insert(name, value);
+        }
+    }
 }
 
 /// Rewrites an origin's response head for the client; a `HEAD` response keeps its `Content-Length`.
@@ -415,12 +437,12 @@ pub(crate) async fn forward(
         revocation,
         route,
     } = admission;
-    let slot = match super::service::take_slot(ctx, ticket.clone(), &capacity_key, &route) {
+    let slot = match super::service::take_slot(ctx, ticket.clone(), &capacity_key) {
         Ok(slot) => slot,
         Err(resp) => return *resp,
     };
-    let upstream = match connect::direct(&host, port, &ticket, ctx).await {
-        Ok(upstream) => upstream,
+    let (upstream, chain) = match connect::open(&route, &host, port, &ticket, ctx).await {
+        Ok(opened) => opened,
         Err(r) => return super::service::refuse(ctx, r.stage, r.status, &r.reason),
     };
     let handshake = client::Builder::new()
@@ -436,10 +458,14 @@ pub(crate) async fn forward(
             "upstream handshake failed",
         );
     };
+    let (form, route) = match chain {
+        None => (TargetForm::Origin, RouteKind::Direct),
+        Some(_) => (TargetForm::Absolute, RouteKind::Chain),
+    };
     ctx.progress.open();
     ctx.record(EventKind::Opened {
         kind: RequestKind::Forward,
-        route: RouteKind::Direct,
+        route,
     });
     let clock = Arc::new(ExchangeClock::new(Instant::now(), b, slot));
     let method = req.method().clone();
@@ -448,9 +474,18 @@ pub(crate) async fn forward(
         &mut parts,
         &host,
         port,
-        TargetForm::Origin,
+        form,
         ctx.seams.hop.as_ref(),
+        chain.map(|_| &ticket),
     );
+    let credential = chain
+        .and_then(|proxy| proxy.basic.as_ref())
+        .and_then(|(user, password)| connect::basic(user, password))
+        .and_then(|value| HeaderValue::from_bytes(&value).ok());
+    if let Some(mut value) = credential {
+        value.set_sensitive(true);
+        parts.headers.insert(PROXY_AUTHORIZATION, value);
+    }
     let body = Metered::new(body, ctx, &clock, Direction::Up);
     if !body.is_end_stream() && body.size_hint().exact().is_none() {
         parts
@@ -518,11 +553,14 @@ impl Hop for FuzzHop {
     }
 
     fn forwarded_for(&self) -> Option<HeaderValue> {
-        None
+        Some(HeaderValue::from_static("for=fuzz"))
     }
 
-    fn attribution(&self, _ticket: &crate::seams::Ticket) -> Option<(HeaderName, HeaderValue)> {
-        None
+    fn attribution(&self, ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
+        Some((
+            HeaderName::from_static("x-fuzz"),
+            HeaderValue::from_str(ticket.as_str()).ok()?,
+        ))
     }
 }
 
@@ -550,17 +588,32 @@ pub fn fuzz_rewrite(bytes: &[u8]) -> bool {
         .path
         .and_then(|p| p.parse::<Uri>().ok())
         .unwrap_or_else(|| Uri::from_static("/"));
-    for form in [TargetForm::Origin, TargetForm::Absolute] {
+    let ticket = Ticket::new("fuzz-ticket");
+    for (form, chain) in [
+        (TargetForm::Origin, None),
+        (TargetForm::Absolute, Some(&ticket)),
+    ] {
         let mut request = Request::new(());
         *request.uri_mut() = uri.clone();
         *request.headers_mut() = map.clone();
         let (mut parts, ()) = request.into_parts();
-        rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop);
+        rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop, chain);
         assert_eq!(parts.headers.get_all(HOST).iter().count(), 1);
         assert!(clean(&parts.headers, false));
-        if form == TargetForm::Origin {
-            assert!(parts.uri.authority().is_none() && parts.uri.path().starts_with('/'));
-        }
+        assert!(parts.uri.path().starts_with('/'));
+        let authority = parts.uri.authority().map(|a| a.as_str());
+        let chained = chain.is_some();
+        assert_eq!(authority, chained.then_some("origin.test:8080"));
+        assert_eq!(
+            parts
+                .headers
+                .get_all(FORWARDED)
+                .iter()
+                .any(|v| v == "for=fuzz"),
+            chained
+        );
+        let attributed: Vec<_> = parts.headers.get_all("x-fuzz").iter().collect();
+        assert_eq!(attributed == ["fuzz-ticket"], chained);
     }
     for method in [Method::GET, Method::HEAD] {
         let mut response = Response::new(());
@@ -626,17 +679,72 @@ mod tests {
             ("http://a.test:81/%2e/", "/%2e/"),
         ] {
             let mut p = request(uri, &[]);
-            rewrite_request(&mut p, "a.test", 81, TargetForm::Origin, &TestHop);
+            rewrite_request(&mut p, "a.test", 81, TargetForm::Origin, &TestHop, None);
             assert_eq!(p.uri.to_string(), want, "{uri}");
             assert!(p.uri.authority().is_none());
         }
     }
 
     #[test]
-    fn absolute_form_is_kept() {
-        let mut p = request("http://a.test:81/x?q", &[]);
-        rewrite_request(&mut p, "a.test", 81, TargetForm::Absolute, &TestHop);
-        assert_eq!(p.uri.to_string(), "http://a.test:81/x?q");
+    fn absolute_form_is_rebuilt_from_the_canonical_target() {
+        for (uri, host, port, want) in [
+            ("http://a.test:81/x?q", "a.test", 81, "http://a.test:81/x?q"),
+            ("http://A.Test./x", "a.test", 80, "http://a.test/x"),
+            ("http://a.test:80", "a.test", 80, "http://a.test/"),
+            (
+                "http://[2001:db8::1]:8080",
+                "2001:db8::1",
+                8080,
+                "http://[2001:db8::1]:8080/",
+            ),
+        ] {
+            let mut p = request(uri, &[]);
+            rewrite_request(&mut p, host, port, TargetForm::Absolute, &TestHop, None);
+            assert_eq!(p.uri.to_string(), want, "{uri}");
+        }
+    }
+
+    struct ChainHop;
+
+    impl Hop for ChainHop {
+        fn via(&self) -> HeaderValue {
+            HeaderValue::from_static("1.1 engine")
+        }
+
+        fn forwarded_for(&self) -> Option<HeaderValue> {
+            Some(HeaderValue::from_static("for=h"))
+        }
+
+        fn attribution(&self, ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
+            Some((
+                HeaderName::from_static("x-inv"),
+                HeaderValue::from_str(ticket.as_str()).unwrap(),
+            ))
+        }
+    }
+
+    #[test]
+    fn chain_headers_go_only_on_a_chain() {
+        let client = [("x-inv", "forged"), ("forwarded", "for=c")];
+        let mut p = request("http://x/", &client);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &ChainHop, None);
+        assert_eq!(values(&p.headers, "forwarded"), vec!["for=c"]);
+        assert_eq!(values(&p.headers, "x-inv"), vec!["forged"]);
+        assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
+
+        let mut p = request("http://x/", &client);
+        let ticket = Ticket::new("t1");
+        rewrite_request(
+            &mut p,
+            "x",
+            80,
+            TargetForm::Absolute,
+            &ChainHop,
+            Some(&ticket),
+        );
+        assert_eq!(values(&p.headers, "forwarded"), vec!["for=c", "for=h"]);
+        assert_eq!(values(&p.headers, "x-inv"), vec!["t1"]);
+        assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
     }
 
     #[test]
@@ -649,7 +757,7 @@ mod tests {
             ("192.0.2.1", 1, "192.0.2.1:1"),
         ] {
             let mut p = request("http://x/", &[("host", "evil.test"), ("host", "b")]);
-            rewrite_request(&mut p, host, port, TargetForm::Origin, &TestHop);
+            rewrite_request(&mut p, host, port, TargetForm::Origin, &TestHop, None);
             assert_eq!(values(&p.headers, "host"), vec![want], "{host}");
         }
     }
@@ -677,7 +785,7 @@ mod tests {
                 ("via", "1.0 a"),
             ],
         );
-        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None);
         let mut names: Vec<_> = p.headers.keys().map(|k| k.as_str().to_owned()).collect();
         names.sort();
         assert_eq!(names, vec!["host", "via", "x-d"]);
@@ -727,7 +835,7 @@ mod tests {
             "http://x/",
             &[("connection", ",, bad name,\t"), ("x-d", "1")],
         );
-        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None);
         assert!(p.headers.contains_key("x-d"));
     }
 
