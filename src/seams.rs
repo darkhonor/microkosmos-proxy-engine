@@ -283,15 +283,18 @@ pub trait Audit: Send + Sync + 'static {
     fn record(&self, event: Event);
 }
 
-/// Supplies the headers the engine adds to forwarded requests.
+/// Supplies the headers the engine adds to requests it sends onward.
+///
+/// `Via` goes on every forwarded request; `Forwarded` and the attribution header go only on chained
+/// requests, so an origin never receives them.
 pub trait Hop: Send + Sync + 'static {
-    /// The `Via` value.
+    /// The `Via` value, added to every forwarded request and response.
     fn via(&self) -> http::HeaderValue;
 
-    /// The host's own address for `Forwarded: for=` (RFC 7239); constant per engine (design 6.6).
+    /// The host's own address for `Forwarded: for=` (RFC 7239) on chained requests; constant per engine (design 6.6).
     fn forwarded_for(&self) -> Option<http::HeaderValue>;
 
-    /// An attribution header to add for `ticket`, if any.
+    /// An attribution header for `ticket` on chained requests, if any.
     fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)>;
 }
 

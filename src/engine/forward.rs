@@ -1,10 +1,11 @@
 //! Plain-HTTP forwarding: the rewrite, the upstream exchange and the bodies the watchdog clocks.
 
 use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, VIA};
@@ -16,7 +17,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1 as client;
 use hyper_util::rt::TokioIo;
-use tokio::time::{timeout, Instant};
+use tokio::time::Instant;
 
 use super::target::Classified;
 use super::{connect, ConnCtx};
@@ -136,7 +137,7 @@ pub(crate) fn chunked_or_none(headers: &HeaderMap) -> bool {
     }
 }
 
-/// One exchange's deadlines and end, shared by its two bodies and the watchdog.
+/// One exchange's deadlines, capacity slot and end, shared by its two bodies and the watchdog.
 pub(crate) struct ExchangeClock {
     state: Mutex<ClockState>,
 }
@@ -144,16 +145,50 @@ pub(crate) struct ExchangeClock {
 struct ClockState {
     deadlines: Deadlines,
     end: Option<CloseReason>,
+    head_after: Duration,
+    head_by: Option<Instant>,
+    awaiting_head: bool,
+    late: bool,
+    slot: Option<Slot>,
 }
 
 impl ExchangeClock {
-    pub(crate) fn new(start: Instant, b: &Bounds) -> ExchangeClock {
+    pub(crate) fn new(start: Instant, b: &Bounds, slot: Slot) -> ExchangeClock {
         ExchangeClock {
             state: Mutex::new(ClockState {
                 deadlines: Deadlines::new(start, b.idle, b.stall, b.lifetime),
                 end: None,
+                head_after: b.upstream_head,
+                head_by: None,
+                awaiting_head: true,
+                late: false,
+                slot: Some(slot),
             }),
         }
+    }
+
+    /// The request body has been handed to the origin: the wait for its response head starts.
+    fn sent(&self, now: Instant) {
+        let mut s = self.state();
+        if s.head_by.is_none() {
+            s.head_by = now.checked_add(s.head_after);
+        }
+    }
+
+    fn answered(&self) {
+        self.state().awaiting_head = false;
+    }
+
+    /// Marks the response head late if its deadline has passed; `true` the first time.
+    pub(crate) fn lapse(&self, now: Instant) -> bool {
+        let mut s = self.state();
+        let due = s.awaiting_head && !s.late && s.head_by.is_some_and(|at| at <= now);
+        s.late |= due;
+        due
+    }
+
+    fn is_late(&self) -> bool {
+        self.state().late
     }
 
     fn state(&self) -> MutexGuard<'_, ClockState> {
@@ -176,13 +211,17 @@ impl ExchangeClock {
         self.state().deadlines.drained(dir);
     }
 
-    /// Records why the exchange ended; `false` if it had already ended.
+    /// Records why the exchange ended and releases its slot; `false` if it had already ended.
     fn finish(&self, reason: CloseReason) -> bool {
-        let mut s = self.state();
-        if s.end.is_some() {
-            return false;
-        }
-        s.end = Some(reason);
+        let slot = {
+            let mut s = self.state();
+            if s.end.is_some() {
+                return false;
+            }
+            s.end = Some(reason);
+            s.slot.take()
+        };
+        drop(slot);
         true
     }
 
@@ -191,7 +230,12 @@ impl ExchangeClock {
     }
 
     pub(crate) fn next(&self) -> Instant {
-        self.state().deadlines.next()
+        let s = self.state();
+        let next = s.deadlines.next();
+        match s.head_by {
+            Some(at) if s.awaiting_head && !s.late => next.min(at),
+            _ => next,
+        }
     }
 
     pub(crate) fn expired(&self, now: Instant) -> Option<Expiry> {
@@ -266,7 +310,12 @@ impl Body for Metered {
                 }
             }
             Poll::Ready(Some(Err(_))) => conclude(&this.ctx, &this.clock, this.failed()),
-            Poll::Ready(None) => this.ended = true,
+            Poll::Ready(None) => {
+                this.ended = true;
+                if this.dir == Direction::Up {
+                    this.clock.sent(now);
+                }
+            }
             Poll::Pending => {}
         }
         polled
@@ -284,8 +333,12 @@ impl Body for Metered {
 impl Drop for Metered {
     fn drop(&mut self) {
         self.clock.settled(self.dir);
-        if self.dir == Direction::Down && (self.ended || self.inner.is_end_stream()) {
-            conclude(&self.ctx, &self.clock, CloseReason::Done);
+        match self.dir {
+            Direction::Up => self.clock.sent(Instant::now()),
+            Direction::Down if self.ended || self.inner.is_end_stream() => {
+                self.ctx.delivery.await_flush(Arc::clone(&self.clock));
+            }
+            Direction::Down => {}
         }
     }
 }
@@ -346,7 +399,6 @@ pub(crate) struct Exchange {
     pub conn: ClientConn,
     pub clock: Arc<ExchangeClock>,
     pub revocation: Revocation,
-    pub slot: Slot,
 }
 
 fn plain(status: StatusCode, reason: &'static str) -> Response<ForwardBody> {
@@ -400,7 +452,7 @@ pub(crate) async fn forward(
         kind: RequestKind::Forward,
         route: RouteKind::Direct,
     });
-    let clock = Arc::new(ExchangeClock::new(Instant::now(), b));
+    let clock = Arc::new(ExchangeClock::new(Instant::now(), b, slot));
     let method = req.method().clone();
     let (mut parts, body) = req.into_parts();
     rewrite_request(
@@ -422,26 +474,30 @@ pub(crate) async fn forward(
             conn: Box::pin(conn),
             clock: Arc::clone(&clock),
             revocation,
-            slot,
         })
         .await;
-    let answered = timeout(
-        b.upstream_head,
-        sender.send_request(Request::from_parts(parts, body)),
-    )
+    let mut pending = pin!(sender.send_request(Request::from_parts(parts, body)));
+    let answered = poll_fn(|cx| {
+        if clock.is_late() {
+            Poll::Ready(None)
+        } else {
+            pending.as_mut().poll(cx).map(Some)
+        }
+    })
     .await;
     drop(sender);
     let resp = match answered {
-        Err(_) => {
+        None => {
             conclude(ctx, &clock, CloseReason::Io(std::io::ErrorKind::TimedOut));
             return plain(StatusCode::GATEWAY_TIMEOUT, "upstream head timed out");
         }
-        Ok(Err(_)) => {
+        Some(Err(_)) => {
             conclude(ctx, &clock, CloseReason::UpstreamClosed);
             return plain(StatusCode::BAD_GATEWAY, "upstream failed");
         }
-        Ok(Ok(resp)) => resp,
+        Some(Ok(resp)) => resp,
     };
+    clock.answered();
     if !chunked_or_none(resp.headers()) {
         conclude(
             ctx,
@@ -482,13 +538,15 @@ impl Hop for FuzzHop {
 }
 
 /// Parses `bytes` as a request head and rewrites it both ways; panics if a hop-by-hop header survives.
+///
+/// Returns whether `bytes` parsed and were checked.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
-pub fn fuzz_rewrite(bytes: &[u8]) {
+pub fn fuzz_rewrite(bytes: &[u8]) -> bool {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     if !matches!(req.parse(bytes), Ok(httparse::Status::Complete(_))) {
-        return;
+        return false;
     }
     let mut map = HeaderMap::new();
     for h in req.headers.iter() {
@@ -510,7 +568,7 @@ pub fn fuzz_rewrite(bytes: &[u8]) {
         let (mut parts, ()) = request.into_parts();
         rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop);
         assert_eq!(parts.headers.get_all(HOST).iter().count(), 1);
-        assert_clean(&parts.headers, false);
+        assert!(clean(&parts.headers, false));
         if form == TargetForm::Origin {
             assert!(parts.uri.authority().is_none() && parts.uri.path().starts_with('/'));
         }
@@ -520,18 +578,17 @@ pub fn fuzz_rewrite(bytes: &[u8]) {
         *response.headers_mut() = map.clone();
         let (mut parts, ()) = response.into_parts();
         rewrite_response(&mut parts, &method, &FuzzHop);
-        assert_clean(&parts.headers, method == Method::HEAD);
+        assert!(clean(&parts.headers, method == Method::HEAD));
     }
+    true
 }
 
 #[cfg(feature = "fuzzing")]
-fn assert_clean(headers: &HeaderMap, head: bool) {
-    for name in HOP_BY_HOP {
-        assert!(!headers.contains_key(name), "{name}");
-    }
-    assert!(!headers.contains_key(http::header::PROXY_AUTHORIZATION));
-    assert!(head || !headers.contains_key(CONTENT_LENGTH));
-    assert!(headers.get_all(VIA).iter().any(|v| v == "1.1 fuzz"));
+fn clean(headers: &HeaderMap, head: bool) -> bool {
+    HOP_BY_HOP.iter().all(|name| !headers.contains_key(*name))
+        && !headers.contains_key(http::header::PROXY_AUTHORIZATION)
+        && (head || !headers.contains_key(CONTENT_LENGTH))
+        && headers.get_all(VIA).iter().any(|v| v == "1.1 fuzz")
 }
 
 #[cfg(test)]
@@ -709,9 +766,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_clock_ends_once_and_clocks_frames() {
-        let b = crate::config::Bounds {
+    fn bounds() -> crate::config::Bounds {
+        crate::config::Bounds {
             head_read: std::time::Duration::from_secs(1),
             head_max_bytes: 8192,
             head_max_count: 10,
@@ -728,10 +784,58 @@ mod tests {
             copy_buffer: 1,
             linger: std::time::Duration::from_secs(1),
             lingering: 1,
-        };
+        }
+    }
+
+    struct Release(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_head_deadline_starts_when_the_body_is_sent() {
+        let s = std::time::Duration::from_secs(1);
+        let mut b = bounds();
+        b.upstream_head = s * 2;
+        let t0 = Instant::now();
+        let c = ExchangeClock::new(t0, &b, Slot::new(()));
+        assert_eq!(c.next(), t0 + s * 50);
+        assert!(!c.lapse(t0 + s * 40));
+        c.sent(t0 + s * 3);
+        assert_eq!(c.next(), t0 + s * 5);
+        c.sent(t0 + s * 4);
+        assert_eq!(c.next(), t0 + s * 5);
+        assert!(!c.lapse(t0 + s * 4));
+        assert!(!c.is_late());
+        assert!(c.lapse(t0 + s * 5));
+        assert!(c.is_late());
+        assert!(!c.lapse(t0 + s * 6));
+        assert_eq!(c.next(), t0 + s * 50);
+
+        let c = ExchangeClock::new(t0, &b, Slot::new(()));
+        c.sent(t0);
+        c.answered();
+        assert!(!c.lapse(t0 + s * 9));
+        assert!(!c.is_late());
+        assert_eq!(c.next(), t0 + s * 50);
+
+        b.upstream_head = std::time::Duration::MAX;
+        let c = ExchangeClock::new(t0, &b, Slot::new(()));
+        c.sent(t0);
+        assert_eq!(c.next(), t0 + s * 50);
+        assert!(!c.lapse(t0 + s * 49));
+    }
+
+    #[test]
+    fn the_clock_ends_once_and_clocks_frames() {
+        let b = bounds();
         let s = std::time::Duration::from_secs(1);
         let t0 = Instant::now();
-        let c = ExchangeClock::new(t0, &b);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = ExchangeClock::new(t0, &b, Slot::new(Release(Arc::clone(&released))));
         assert_eq!(c.next(), t0 + s * 50);
         c.passed(Direction::Down, t0 + s);
         assert_eq!(c.next(), t0 + s * 6);
@@ -746,7 +850,9 @@ mod tests {
         c.drain_by(t0 + s * 7);
         assert_eq!(c.expired(t0 + s * 7), Some(Expiry::Drain));
         assert!(!c.ended());
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
         assert!(c.finish(CloseReason::Done));
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
         assert!(c.ended());
         assert!(!c.finish(CloseReason::PeerClosed));
         assert_eq!(c.state().end, Some(CloseReason::Done));
@@ -755,14 +861,39 @@ mod tests {
     #[cfg(feature = "fuzzing")]
     #[test]
     fn fuzz_rewrite_takes_any_bytes() {
-        for input in [
-            &b""[..],
-            b"GET http://a.test/ HTTP/1.1\r\nProxy-Authorization: x\r\nConnection: proxy-authorization, host\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
-            b"GET * HTTP/1.1\r\nConnection: ,,\r\n\r\n",
-            b"\xff\xfe",
+        for (input, checked) in [
+            (&b""[..], false),
+            (b"GET / HTTP/1.1\r\nHost: a", false),
+            (b"\xff\xfe", false),
+            (b"GET http://a.test/ HTTP/1.1\r\nProxy-Authorization: x\r\nConnection: proxy-authorization, host\r\n\r\n", true),
+            (b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", true),
+            (b"GET * HTTP/1.1\r\nConnection: ,,\r\n\r\n", true),
         ] {
-            fuzz_rewrite(input);
+            assert_eq!(fuzz_rewrite(input), checked, "{input:?}");
         }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn clean_names_each_violation() {
+        let via = |h: &mut HeaderMap| h.append(VIA, HeaderValue::from_static("1.1 fuzz"));
+        let mut ok = HeaderMap::new();
+        via(&mut ok);
+        assert!(clean(&ok, false));
+        let mut no_via = HeaderMap::new();
+        no_via.insert("x-a", HeaderValue::from_static("1"));
+        assert!(!clean(&no_via, false));
+        for name in HOP_BY_HOP
+            .iter()
+            .copied()
+            .chain(["proxy-authorization", "content-length"])
+        {
+            let mut h = ok.clone();
+            h.insert(HeaderName::from_static(name), HeaderValue::from_static("1"));
+            assert!(!clean(&h, false), "{name}");
+        }
+        let mut cl = ok.clone();
+        cl.insert(CONTENT_LENGTH, HeaderValue::from_static("1"));
+        assert!(clean(&cl, true));
     }
 }

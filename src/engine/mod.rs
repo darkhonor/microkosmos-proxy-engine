@@ -4,6 +4,7 @@ mod connect;
 mod forward;
 mod service;
 pub(crate) mod target;
+mod wire;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -69,6 +70,7 @@ pub(crate) struct ConnCtx {
     pub drain: DrainSignal,
     pub progress: Arc<ConnProgress>,
     pub exchanges: mpsc::Sender<forward::Exchange>,
+    pub delivery: Arc<wire::Delivery>,
 }
 
 /// How far a connection got, read by the supervisor if its task panics or is aborted.
@@ -281,6 +283,7 @@ impl Engine {
                         drain: inner.drain.signal(),
                         progress: Arc::new(ConnProgress::default()),
                         exchanges,
+                        delivery: Arc::default(),
                     };
                     let conn: ConnFuture = Box::pin(service::run(
                         stream,

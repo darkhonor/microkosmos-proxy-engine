@@ -518,13 +518,19 @@ async fn forward_authority_rules() {
     let (o, mut rx) = recording_origin(OK_HELLO).await;
     let h = harness(opts_for(ScriptedPolicy::default())).await;
     let p = o.port();
-    for target in [
-        format!("http://user@origin.test:{p}/"),
-        format!("http://user:pw@origin.test:{p}/"),
-        "http://origin.test:0/".to_string(),
-        "http://origin.test:65536/".to_string(),
-        "http://:80/".to_string(),
-    ] {
+    for (i, (target, reason)) in [
+        (format!("http://user@origin.test:{p}/"), "invalid authority"),
+        (
+            format!("http://user:pw@origin.test:{p}/"),
+            "invalid authority",
+        ),
+        ("http://origin.test:0/".to_string(), "invalid authority"),
+        ("http://origin.test:65536/".to_string(), "invalid authority"),
+        ("http://:80/".to_string(), "invalid authority"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut s = send(
             h.addr,
             format!("GET {target} HTTP/1.1\r\nHost: origin.test\r\n\r\n").as_bytes(),
@@ -532,6 +538,13 @@ async fn forward_authority_rules() {
         .await;
         let head = read_head(&mut s).await;
         assert_eq!(status(&head), 400, "{target}: {head}");
+        wait_until(&target, || h.audit.events().len() == i + 1).await;
+        let last = h.audit.events().pop().unwrap();
+        assert_eq!(
+            refused(&last),
+            Some((Stage::Head, Some(400), reason)),
+            "{target}"
+        );
     }
     assert!(h.policy.seen().is_empty());
     assert!(rx.try_recv().is_err());
@@ -986,30 +999,42 @@ async fn an_origin_that_dies_mid_response_is_upstream_closed() {
 #[tokio::test]
 async fn a_pipelined_refusal_carries_its_own_labels() {
     let (o, _rx) = recording_origin(OK_HELLO).await;
-    let h = harness(opts_for(ScriptedPolicy::new(vec![
+    let mut opts = opts_for(ScriptedPolicy::new(vec![
         admit("t1"),
+        admit("t2"),
         Decision::Refuse {
             status: StatusCode::FORBIDDEN,
             reason: "no".into(),
         },
-    ])))
-    .await;
+    ]));
+    opts.caps.per_key = 1;
+    let h = harness(opts).await;
     let p = o.port();
-    let two = format!(
+    let three = format!(
         "GET http://origin.test:{p}/ HTTP/1.1\r\nHost: o\r\n\r\n\
+         GET http://origin.test:{p}/2 HTTP/1.1\r\nHost: o\r\n\r\n\
          GET http://other.test/ HTTP/1.1\r\nHost: o\r\n\r\n"
     );
-    let mut s = send(h.addr, two.as_bytes()).await;
+    let mut s = send(h.addr, three.as_bytes()).await;
     let (head, _) = response_with_body(&mut s).await;
-    assert_eq!(status(&head), 200);
+    assert_eq!(status(&head), 200, "{head}");
     let (head, _) = response_with_body(&mut s).await;
-    assert_eq!(status(&head), 403);
-    let closed = h.audit.wait_closed().await;
-    assert_eq!(closed.ticket, Some(Ticket::new("t1")));
-    assert_eq!(closed.target, Some(("origin.test".to_string(), p)));
+    assert_eq!(status(&head), 200, "{head}");
+    let (head, _) = response_with_body(&mut s).await;
+    assert_eq!(status(&head), 403, "{head}");
     let e = h.audit.wait_refused().await;
     assert_eq!(e.ticket, None);
     assert_eq!(e.target, Some(("other.test".to_string(), 80)));
+    let closed: Vec<_> = h
+        .audit
+        .events()
+        .into_iter()
+        .filter(|e| close_reason(&e.kind).is_some())
+        .collect();
+    assert_eq!(closed.len(), 2);
+    assert_eq!(closed[0].ticket, Some(Ticket::new("t1")));
+    assert_eq!(closed[0].target, Some(("origin.test".to_string(), p)));
+    assert_eq!(closed[1].ticket, Some(Ticket::new("t2")));
 }
 
 #[tokio::test]
@@ -1057,4 +1082,251 @@ async fn a_forward_that_finishes_inside_the_drain_is_done() {
     let closed = h.audit.wait_closed().await;
     assert_eq!(close_reason(&closed.kind), Some(CloseReason::Done));
     bounded(h.serve).await.unwrap().unwrap();
+}
+
+/// A client-facing stream that accepts `budget` bytes and then never again: a client that stopped reading.
+struct Choked {
+    inner: TcpStream,
+    budget: usize,
+}
+
+impl tokio::io::AsyncRead for Choked {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Choked {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.budget == 0 {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(self.budget);
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, &buf[..n]);
+        if let std::task::Poll::Ready(Ok(n)) = polled {
+            self.budget -= n;
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ChokedAcceptor(TcpListener);
+
+impl microkosmos_proxy_engine::Acceptor for ChokedAcceptor {
+    type Stream = Choked;
+
+    fn accept(
+        &mut self,
+    ) -> microkosmos_proxy_engine::BoxFuture<
+        '_,
+        std::io::Result<(Choked, microkosmos_proxy_engine::Peer)>,
+    > {
+        Box::pin(async move {
+            let (inner, remote) = self.0.accept().await?;
+            let local = inner.local_addr()?;
+            Ok((
+                Choked {
+                    inner,
+                    budget: 2048,
+                },
+                microkosmos_proxy_engine::Peer::new(microkosmos_proxy_engine::PeerAddr::Tcp {
+                    local,
+                    remote,
+                }),
+            ))
+        })
+    }
+}
+
+/// An engine whose client-facing writes stop after 2 KiB, as if the client stopped reading, and a client.
+async fn choked(opts: Opts) -> (Harness, TcpStream) {
+    let (engine, audit, policy, resolver, capacity) = engine(opts);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = engine.clone();
+    let serve = tokio::spawn(async move { serving.serve(ChokedAcceptor(listener)).await });
+    let client = TcpStream::connect(addr).await.unwrap();
+    (
+        Harness {
+            addr,
+            engine,
+            audit,
+            policy,
+            resolver,
+            capacity,
+            serve,
+        },
+        client,
+    )
+}
+
+#[tokio::test]
+async fn a_response_tail_the_client_never_reads_stalls_out() {
+    let len = 12 * 1024;
+    let (gone_tx, mut gone) = mpsc::unbounded_channel();
+    let o = origin(move |mut s| {
+        let gone_tx = gone_tx.clone();
+        async move {
+            let _ = head_of(&mut s).await;
+            let mut reply =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+            reply.extend(std::iter::repeat_n(b'z', len));
+            let _ = s.write_all(&reply).await;
+            let mut b = [0u8; 64];
+            while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
+            let _ = gone_tx.send(());
+        }
+    })
+    .await;
+    let mut b = bounds();
+    b.stall = Duration::from_secs(1);
+    let (h, mut s) = choked(Opts {
+        bounds: b,
+        ..opts_for(ScriptedPolicy::default())
+    })
+    .await;
+    let start = Instant::now();
+    s.write_all(
+        format!(
+            "GET http://origin.test:{}/ HTTP/1.1\r\nHost: o\r\n\r\n",
+            o.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let closed = h.audit.wait_closed().await;
+    assert_eq!(
+        close_reason(&closed.kind),
+        Some(CloseReason::Stall(Direction::Down))
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    bounded(gone.recv()).await.unwrap();
+    wait_until("peer slot released", || h.capacity.peers() == 0).await;
+    let got = read_to_close(&mut s).await;
+    assert!(got.len() < len, "{}", got.len());
+}
+
+#[tokio::test]
+async fn a_refusal_the_client_never_reads_is_cut() {
+    let mut b = bounds();
+    b.stall = Duration::from_secs(1);
+    let (h, mut s) = choked(Opts {
+        bounds: b,
+        ..opts_for(ScriptedPolicy::new(vec![Decision::Refuse {
+            status: StatusCode::FORBIDDEN,
+            reason: "n".repeat(64 * 1024),
+        }]))
+    })
+    .await;
+    let start = Instant::now();
+    s.write_all(b"GET http://origin.test/ HTTP/1.1\r\nHost: o\r\n\r\n")
+        .await
+        .unwrap();
+    h.audit.wait_refused().await;
+    wait_until("peer slot released", || h.capacity.peers() == 0).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    let got = read_to_close(&mut s).await;
+    assert!(got.len() <= 2048, "{}", got.len());
+    assert_eq!(h.audit.events().len(), 1);
+}
+
+#[tokio::test]
+async fn a_slow_upload_longer_than_upstream_head_succeeds() {
+    let (o, mut rx) = recording_origin(OK_HELLO).await;
+    let mut b = bounds();
+    b.upstream_head = Duration::from_millis(300);
+    let h = harness(Opts {
+        bounds: b,
+        ..opts_for(ScriptedPolicy::default())
+    })
+    .await;
+    let mut s = send(
+        h.addr,
+        format!(
+            "POST http://origin.test:{}/ HTTP/1.1\r\nHost: o\r\nContent-Length: 10\r\n\r\n",
+            o.port()
+        )
+        .as_bytes(),
+    )
+    .await;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.write_all(b"u").await.unwrap();
+    }
+    let (head, body) = response_with_body(&mut s).await;
+    assert_eq!(
+        (status(&head), body.as_slice()),
+        (200, &b"hello"[..]),
+        "{head}"
+    );
+    let (_, sent) = received(&mut rx).await;
+    assert_eq!(sent, b"uuuuuuuuuu");
+}
+
+#[tokio::test]
+async fn upstream_head_starts_when_the_body_is_sent() {
+    let o = origin(|mut s| async move {
+        let head = head_of(&mut s).await;
+        let _ = body_of(&mut s, &head).await;
+        let mut b = [0u8; 1];
+        let _ = s.read(&mut b).await;
+    })
+    .await;
+    let mut b = bounds();
+    b.upstream_head = Duration::from_millis(300);
+    let h = harness(Opts {
+        bounds: b,
+        ..opts_for(ScriptedPolicy::default())
+    })
+    .await;
+    let mut s = send(
+        h.addr,
+        format!(
+            "POST http://origin.test:{}/ HTTP/1.1\r\nHost: o\r\nContent-Length: 3\r\n\r\n",
+            o.port()
+        )
+        .as_bytes(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    s.write_all(b"abc").await.unwrap();
+    let sent = Instant::now();
+    let head = read_head(&mut s).await;
+    assert_eq!(status(&head), 504, "{head}");
+    let elapsed = sent.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
 }

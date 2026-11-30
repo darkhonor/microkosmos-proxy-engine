@@ -24,6 +24,7 @@ use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 
 use super::forward::{self, conclude, ExchangeClock, ForwardBody};
 use super::target::{classify, Classified};
+use super::wire::Wire;
 use super::{connect, ConnCtx};
 use crate::discipline::{rearm_at, Slot};
 use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
@@ -78,7 +79,13 @@ pub(crate) async fn run<S>(
     });
     let ended = {
         let mut conn = pin!(http
-            .serve_connection(TokioIo::new(stream), svc)
+            .serve_connection(
+                TokioIo::new(Wire {
+                    inner: stream,
+                    ctx: ctx.clone(),
+                }),
+                svc
+            )
             .with_upgrades());
         watch(conn.as_mut(), |c| c.graceful_shutdown(), exchanges, &ctx).await
     };
@@ -188,7 +195,6 @@ struct Current {
     conn: Option<forward::ClientConn>,
     clock: Arc<ExchangeClock>,
     fired: Pin<Box<dyn Future<Output = RevokeReason> + Send>>,
-    _slot: Slot,
 }
 
 impl Current {
@@ -198,7 +204,6 @@ impl Current {
             conn: Some(ex.conn),
             clock: ex.clock,
             fired: Box::pin(async move { revocation.fired().await }),
-            _slot: ex.slot,
         }
     }
 
@@ -215,11 +220,35 @@ impl Current {
         if let Poll::Ready(r) = self.fired.as_mut().poll(cx) {
             return Some(revoked(r));
         }
+        if self.clock.lapse(now) {
+            cx.waker().wake_by_ref();
+        }
         self.clock.expired(now).map(expired)
     }
 }
 
-/// Serves `conn` while bounding each forwarded exchange; `None` if a bound cut the connection.
+/// Why the watchdog cuts the connection at `now`, if it must; `Some(None)` cuts with nothing to record.
+fn due(current: Option<&Current>, ctx: &ConnCtx, now: Instant) -> Option<Option<CloseReason>> {
+    if let Some(e) = current.and_then(|c| c.clock.expired(now)) {
+        return Some(Some(expired(e)));
+    }
+    let stall = ctx.config.bounds().stall;
+    if ctx.delivery.deadline(stall).is_some_and(|at| at <= now) {
+        return Some(current.map(|_| CloseReason::Stall(Direction::Down)));
+    }
+    None
+}
+
+fn next_deadline(current: Option<&Current>, ctx: &ConnCtx) -> Option<Instant> {
+    let wire = ctx.delivery.deadline(ctx.config.bounds().stall);
+    let clock = current.map(|c| c.clock.next());
+    match (wire, clock) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Serves `conn` while bounding each forwarded exchange and every response write; `None` if a bound cut the connection.
 async fn watch<F>(
     mut conn: Pin<&mut F>,
     shutdown: impl Fn(Pin<&mut F>),
@@ -234,8 +263,8 @@ where
     let mut started = pin!(drain.started());
     let mut drain_at: Option<Instant> = None;
     let mut current: Option<Current> = None;
-    let mut armed = Instant::now();
-    let mut sleep = pin!(sleep_until(armed));
+    let mut armed: Option<Instant> = None;
+    let mut sleep = pin!(sleep_until(Instant::now()));
     poll_fn(|cx| {
         let now = Instant::now();
         if drain_at.is_none() && started.as_mut().poll(cx).is_ready() {
@@ -260,8 +289,6 @@ where
                 if let Some(at) = drain_at {
                     ex.clock.drain_by(at);
                 }
-                armed = rearm_at(ex.clock.next(), now);
-                sleep.as_mut().reset(armed);
                 current = Some(Current::new(ex));
             }
             let Some(c) = current.as_mut() else {
@@ -276,21 +303,31 @@ where
             }
             current = None;
         }
-        if let Some(c) = &current {
-            let next = c.clock.next();
-            if next < armed {
-                armed = rearm_at(next, now);
-                sleep.as_mut().reset(armed);
-            }
-            while sleep.as_mut().poll(cx).is_ready() {
-                let now = Instant::now();
-                if let Some(e) = c.clock.expired(now) {
-                    conclude(ctx, &c.clock, expired(e));
-                    return Poll::Ready(None);
+        loop {
+            let now = Instant::now();
+            if let Some(cut) = due(current.as_ref(), ctx, now) {
+                if let (Some(reason), Some(c)) = (cut, &current) {
+                    conclude(ctx, &c.clock, reason);
                 }
-                armed = rearm_at(c.clock.next(), now);
-                sleep.as_mut().reset(armed);
+                return Poll::Ready(None);
             }
+            let Some(next) = next_deadline(current.as_ref(), ctx) else {
+                armed = None;
+                break;
+            };
+            if armed != Some(next) {
+                armed = Some(next);
+                sleep.as_mut().reset(rearm_at(next, now));
+            }
+            if sleep.as_mut().poll(cx).is_pending() {
+                break;
+            }
+            if let Some(c) = &current {
+                if c.clock.lapse(Instant::now()) {
+                    cx.waker().wake_by_ref();
+                }
+            }
+            armed = None;
         }
         Poll::Pending
     })
@@ -544,7 +581,7 @@ where
     } = pending;
     let parts = match upgrade.await {
         Ok(upgraded) => upgraded
-            .downcast::<TokioIo<S>>()
+            .downcast::<TokioIo<Wire<S>>>()
             .map_err(|_| CloseReason::Io(io::ErrorKind::Other)),
         Err(_) => Err(CloseReason::PeerClosed),
     };
@@ -566,7 +603,7 @@ where
         buffer: b.copy_buffer,
     };
     let client = Counted {
-        inner: parts.io.into_inner(),
+        inner: parts.io.into_inner().inner,
         ctx,
         dir: Direction::Down,
     };
