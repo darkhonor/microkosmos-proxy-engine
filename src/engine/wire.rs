@@ -1,5 +1,6 @@
 //! The client-facing stream: whether hyper has written bytes it has not yet flushed, and since when.
 
+use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -12,6 +13,85 @@ use tokio::time::Instant;
 use super::forward::{conclude, ExchangeClock};
 use super::ConnCtx;
 use crate::event::CloseReason;
+
+/// What the client has sent: its byte count, where its heads end, and where the next head starts.
+#[derive(Default)]
+pub(crate) struct Reads {
+    scan: Mutex<Scan>,
+}
+
+#[derive(Default)]
+struct Scan {
+    total: u64,
+    last: [u8; 2],
+    ends: VecDeque<u64>,
+    next: Next,
+    heard: bool,
+}
+
+#[derive(Default)]
+enum Next {
+    #[default]
+    Fresh,
+    At(u64),
+    Unknown,
+}
+
+const ENDS_KEPT: usize = 64;
+
+impl Reads {
+    fn scan(&self) -> MutexGuard<'_, Scan> {
+        self.scan.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn saw(&self, bytes: &[u8]) {
+        let mut s = self.scan();
+        for &b in bytes {
+            s.total += 1;
+            if b == b'\n' && (s.last[1] == b'\n' || s.last == *b"\n\r") {
+                if s.ends.len() == ENDS_KEPT {
+                    s.ends.pop_front();
+                }
+                let at = s.total;
+                s.ends.push_back(at);
+            }
+            s.last = [s.last[1], b];
+        }
+        s.heard |= !bytes.is_empty();
+    }
+
+    /// A head was parsed whose body is `body` bytes long, or of unknown length if `None`.
+    pub(crate) fn headed(&self, body: Option<u64>) {
+        let mut s = self.scan();
+        let start = match s.next {
+            Next::Fresh => 0,
+            Next::At(at) => at,
+            Next::Unknown => return,
+        };
+        while s.ends.front().is_some_and(|&e| e <= start) {
+            s.ends.pop_front();
+        }
+        s.next = match (s.ends.pop_front(), body) {
+            (Some(end), Some(len)) => Next::At(end.saturating_add(len)),
+            _ => Next::Unknown,
+        };
+    }
+
+    /// A request ended.
+    pub(crate) fn ended(&self) {
+        self.scan().heard = false;
+    }
+
+    /// Whether a request has ended and the client has sent nothing of another since.
+    pub(crate) fn quiet(&self) -> bool {
+        let s = self.scan();
+        match s.next {
+            Next::Fresh => false,
+            Next::At(at) => s.total <= at,
+            Next::Unknown => !s.heard,
+        }
+    }
+}
 
 /// Delivery state of one connection's responses.
 #[derive(Default)]
@@ -78,9 +158,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Wire<S> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.ctx.progress.heard();
-        }
+        self.ctx.progress.reads.saw(&buf.filled()[before..]);
         polled
     }
 }
@@ -146,5 +224,81 @@ mod tests {
         d.wrote(false, t0 + s * 5);
         assert_eq!(d.deadline(s), Some(t0 + s * 6));
         assert_eq!(d.deadline(Duration::MAX), None);
+    }
+
+    #[test]
+    fn a_first_head_is_never_quiet() {
+        let r = Reads::default();
+        assert!(!r.quiet());
+        r.ended();
+        assert!(!r.quiet());
+    }
+
+    #[test]
+    fn quiet_means_nothing_past_the_last_request() {
+        for head in [
+            &b"GET / HTTP/1.1\r\nA: b\r\n\r\n"[..],
+            b"GET / HTTP/1.1\nA: b\n\n",
+        ] {
+            let r = Reads::default();
+            for chunk in head.chunks(3) {
+                r.saw(chunk);
+            }
+            r.headed(Some(0));
+            r.ended();
+            assert!(r.quiet());
+            r.saw(b"G");
+            assert!(!r.quiet());
+        }
+    }
+
+    #[test]
+    fn a_body_is_skipped_even_if_it_holds_a_blank_line() {
+        let r = Reads::default();
+        r.saw(b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\n\r\n");
+        r.headed(Some(4));
+        assert!(!r.quiet());
+        r.headed(Some(0));
+        assert!(r.quiet());
+        r.saw(b"\r");
+        assert!(!r.quiet());
+    }
+
+    #[test]
+    fn an_unknown_length_falls_back_to_bytes_since_the_end() {
+        let r = Reads::default();
+        r.saw(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        r.headed(None);
+        assert!(!r.quiet());
+        r.ended();
+        assert!(r.quiet());
+        r.saw(b"");
+        assert!(r.quiet());
+        r.saw(b"G");
+        assert!(!r.quiet());
+        r.headed(Some(0));
+        r.ended();
+        assert!(r.quiet());
+    }
+
+    #[test]
+    fn a_head_with_no_end_seen_is_unknown() {
+        let r = Reads::default();
+        r.saw(b"GET / HTTP/1.1\r\n");
+        r.headed(Some(0));
+        r.ended();
+        assert!(r.quiet());
+        r.saw(b"x");
+        assert!(!r.quiet());
+    }
+
+    #[test]
+    fn only_the_newest_head_ends_are_kept() {
+        let r = Reads::default();
+        for _ in 0..ENDS_KEPT + 5 {
+            r.saw(b"\n\n");
+        }
+        assert_eq!(r.scan().ends.len(), ENDS_KEPT);
+        assert_eq!(r.scan().ends.back(), Some(&(2 * (ENDS_KEPT as u64 + 5))));
     }
 }

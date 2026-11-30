@@ -1516,3 +1516,56 @@ async fn a_silent_keepalive_after_a_forward_records_nothing() {
         "{kinds:#?}"
     );
 }
+
+#[tokio::test]
+async fn a_later_head_pipelined_with_the_first_that_times_out_is_recorded() {
+    let (o, _rx) = recording_origin(OK_HELLO).await;
+    let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
+    opts.bounds.head_read = Duration::from_millis(300);
+    let h = harness(opts).await;
+    let p = o.port();
+    let mut s = send(
+        h.addr,
+        format!(
+            "GET http://origin.test:{p}/ HTTP/1.1\r\nHost: origin.test\r\n\r\n\
+             GET http://origin.test/ HT"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (head, _) = response_with_body(&mut s).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(read_to_close(&mut s).await.is_empty());
+    let e = h.audit.wait_refused().await;
+    assert_eq!(refused(&e), Some((Stage::Head, None, "head timed out")));
+}
+
+#[tokio::test]
+async fn a_silent_keepalive_after_a_body_records_nothing() {
+    let (o, _rx) = recording_origin(OK_HELLO).await;
+    let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
+    opts.bounds.head_read = Duration::from_millis(300);
+    let h = harness(opts).await;
+    let p = o.port();
+    let mut s = send(
+        h.addr,
+        format!(
+            "POST http://origin.test:{p}/ HTTP/1.1\r\nHost: origin.test\r\n\
+             Content-Length: 8\r\n\r\n\r\n\r\nbody"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let (head, _) = response_with_body(&mut s).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(read_to_close(&mut s).await.is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let kinds = h.audit.kinds();
+    assert!(
+        matches!(
+            &kinds[..],
+            [EventKind::Opened { .. }, EventKind::Closed { .. }]
+        ),
+        "{kinds:#?}"
+    );
+}

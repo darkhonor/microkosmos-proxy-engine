@@ -397,6 +397,7 @@ async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
 
 async fn answer(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     let ctx = &state.ctx;
+    ctx.progress.reads.headed(body_length(req.headers()));
     let classified = classify(
         req.method(),
         req.uri(),
@@ -439,6 +440,17 @@ async fn answer(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
             let upgrade = hyper::upgrade::on(&mut req);
             admitted(state, &host, port, admission, upgrade).await
         }
+    }
+}
+
+/// The request body's length on the wire, if its framing gives one.
+fn body_length(headers: &http::HeaderMap) -> Option<u64> {
+    if headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return None;
+    }
+    match headers.get(http::header::CONTENT_LENGTH) {
+        None => Some(0),
+        Some(v) => v.to_str().ok()?.trim().parse().ok(),
     }
 }
 
