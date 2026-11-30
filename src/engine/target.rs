@@ -9,16 +9,8 @@ use crate::event::Stage;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Classified {
-    Tunnel {
-        host: String,
-        port: u16,
-    },
-    Forward {
-        host: String,
-        port: u16,
-        #[allow(dead_code)]
-        uri: Uri,
-    },
+    Tunnel { host: String, port: u16 },
+    Forward { host: String, port: u16, uri: Uri },
 }
 
 pub(crate) type Refusal = (StatusCode, Stage, &'static str);

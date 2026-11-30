@@ -18,7 +18,7 @@ pub use discipline::{
     rearm_at, Capacity, CountingCapacity, CountingCaps, Deadlines, Drain, DrainSignal, Expiry, Slot,
 };
 #[cfg(feature = "fuzzing")]
-pub use engine::fuzz_classify;
+pub use engine::{fuzz_classify, fuzz_rewrite};
 pub use engine::{Engine, Seams};
 pub use event::{CloseReason, Direction, Event, EventKind, RouteKind, Stage};
 pub use peer::{Acceptor, Peer, PeerAddr, TcpAcceptor};

@@ -191,7 +191,7 @@ impl Leg {
     }
 }
 
-fn expired(e: Expiry) -> CloseReason {
+pub(crate) fn expired(e: Expiry) -> CloseReason {
     match e {
         Expiry::Idle => CloseReason::Idle,
         Expiry::Stall(dir) => CloseReason::Stall(dir),
@@ -200,7 +200,7 @@ fn expired(e: Expiry) -> CloseReason {
     }
 }
 
-fn revoked(r: RevokeReason) -> CloseReason {
+pub(crate) fn revoked(r: RevokeReason) -> CloseReason {
     match r {
         RevokeReason::Revoked => CloseReason::Revoked,
         RevokeReason::Reclaimed => CloseReason::Reclaimed,

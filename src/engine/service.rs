@@ -1,6 +1,7 @@
 //! One connection: pre-admission, the head phase, the decision and the tunnel.
 
 use std::convert::Infallible;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -9,8 +10,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http::header::{CONNECTION, CONTENT_TYPE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
+use http::{HeaderValue, Request, Response, StatusCode, Uri};
 use hyper::body::Incoming;
 use hyper::ext::ReasonPhrase;
 use hyper::server::conn::http1;
@@ -19,21 +19,24 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::sync::mpsc;
+use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 
-use super::connect;
+use super::forward::{self, conclude, ExchangeClock, ForwardBody};
 use super::target::{classify, Classified};
-use super::ConnCtx;
-use crate::discipline::Slot;
+use super::{connect, ConnCtx};
+use crate::discipline::{rearm_at, Slot};
 use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
-use crate::revocation::Revocation;
-use crate::seams::{decode_basic, Admission, Decision, ProxyRequest, RequestKind, Route};
-use crate::tunnel::{self, CopyBounds};
+use crate::revocation::{Revocation, RevokeReason};
+use crate::seams::{
+    decode_basic, Admission, CapacityKey, Decision, ProxyRequest, RequestKind, Route, Ticket,
+};
+use crate::tunnel::{self, expired, revoked, CopyBounds};
 
 const PEER_REFUSAL: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-type Body = Full<Bytes>;
+type Body = ForwardBody;
 
 struct ConnState {
     ctx: ConnCtx,
@@ -53,6 +56,7 @@ pub(crate) async fn run<S>(
     ctx: ConnCtx,
     http: http1::Builder,
     lingering: Arc<AtomicUsize>,
+    exchanges: mpsc::Receiver<forward::Exchange>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -76,14 +80,10 @@ pub(crate) async fn run<S>(
         let mut conn = pin!(http
             .serve_connection(TokioIo::new(stream), svc)
             .with_upgrades());
-        let mut drain = ctx.drain.clone();
-        tokio::select! {
-            ended = conn.as_mut() => ended,
-            _ = drain.started() => {
-                conn.as_mut().graceful_shutdown();
-                conn.await
-            }
-        }
+        watch(conn.as_mut(), |c| c.graceful_shutdown(), exchanges, &ctx).await
+    };
+    let Some(ended) = ended else {
+        return;
     };
     let pending = state
         .tunnel
@@ -184,13 +184,131 @@ async fn discard<S: AsyncRead + Unpin>(stream: &mut S, max: usize) {
     }
 }
 
+struct Current {
+    conn: Option<forward::ClientConn>,
+    clock: Arc<ExchangeClock>,
+    fired: Pin<Box<dyn Future<Output = RevokeReason> + Send>>,
+    _slot: Slot,
+}
+
+impl Current {
+    fn new(ex: forward::Exchange) -> Current {
+        let mut revocation = ex.revocation;
+        Current {
+            conn: Some(ex.conn),
+            clock: ex.clock,
+            fired: Box::pin(async move { revocation.fired().await }),
+            _slot: ex.slot,
+        }
+    }
+
+    /// Drives the exchange's client connection; the reason it must be cut, if any.
+    fn poll(&mut self, cx: &mut Context<'_>, now: Instant) -> Option<CloseReason> {
+        if let Some(conn) = self.conn.as_mut() {
+            if conn.as_mut().poll(cx).is_ready() {
+                self.conn = None;
+            }
+        }
+        if self.clock.ended() {
+            return None;
+        }
+        if let Poll::Ready(r) = self.fired.as_mut().poll(cx) {
+            return Some(revoked(r));
+        }
+        self.clock.expired(now).map(expired)
+    }
+}
+
+/// Serves `conn` while bounding each forwarded exchange; `None` if a bound cut the connection.
+async fn watch<F>(
+    mut conn: Pin<&mut F>,
+    shutdown: impl Fn(Pin<&mut F>),
+    mut exchanges: mpsc::Receiver<forward::Exchange>,
+    ctx: &ConnCtx,
+) -> Option<hyper::Result<()>>
+where
+    F: Future<Output = hyper::Result<()>>,
+{
+    let grace = ctx.config.bounds().drain;
+    let mut drain = ctx.drain.clone();
+    let mut started = pin!(drain.started());
+    let mut drain_at: Option<Instant> = None;
+    let mut current: Option<Current> = None;
+    let mut armed = Instant::now();
+    let mut sleep = pin!(sleep_until(armed));
+    poll_fn(|cx| {
+        let now = Instant::now();
+        if drain_at.is_none() && started.as_mut().poll(cx).is_ready() {
+            let at = now.checked_add(grace).unwrap_or(now);
+            drain_at = Some(at);
+            shutdown(conn.as_mut());
+            if let Some(c) = &current {
+                c.clock.drain_by(at);
+            }
+        }
+        if let Poll::Ready(ended) = conn.as_mut().poll(cx) {
+            if let Some(c) = current.take() {
+                conclude(ctx, &c.clock, CloseReason::PeerClosed);
+            }
+            return Poll::Ready(Some(ended));
+        }
+        loop {
+            if current.is_none() {
+                let Poll::Ready(Some(ex)) = exchanges.poll_recv(cx) else {
+                    break;
+                };
+                if let Some(at) = drain_at {
+                    ex.clock.drain_by(at);
+                }
+                armed = rearm_at(ex.clock.next(), now);
+                sleep.as_mut().reset(armed);
+                current = Some(Current::new(ex));
+            }
+            let Some(c) = current.as_mut() else {
+                break;
+            };
+            if let Some(reason) = c.poll(cx, now) {
+                conclude(ctx, &c.clock, reason);
+                return Poll::Ready(None);
+            }
+            if !c.clock.ended() {
+                break;
+            }
+            current = None;
+        }
+        if let Some(c) = &current {
+            let next = c.clock.next();
+            if next < armed {
+                armed = rearm_at(next, now);
+                sleep.as_mut().reset(armed);
+            }
+            while sleep.as_mut().poll(cx).is_ready() {
+                let now = Instant::now();
+                if let Some(e) = c.clock.expired(now) {
+                    conclude(ctx, &c.clock, expired(e));
+                    return Poll::Ready(None);
+                }
+                armed = rearm_at(c.clock.next(), now);
+                sleep.as_mut().reset(armed);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 fn response(status: StatusCode, body: Bytes) -> Response<Body> {
-    let mut resp = Response::new(Full::new(body));
+    let mut resp = Response::new(ForwardBody::fixed(body));
     *resp.status_mut() = status;
     resp
 }
 
-fn refuse(ctx: &ConnCtx, stage: Stage, status: StatusCode, reason: &str) -> Response<Body> {
+pub(crate) fn refuse(
+    ctx: &ConnCtx,
+    stage: Stage,
+    status: StatusCode,
+    reason: &str,
+) -> Response<Body> {
     ctx.record(EventKind::Refused {
         stage,
         status: Some(status),
@@ -238,62 +356,120 @@ async fn answer(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     );
     match classified {
         Err((status, stage, reason)) => refuse(ctx, stage, status, reason),
-        Ok(Classified::Forward { host, port, .. }) => {
+        Ok(Classified::Forward { host, port, uri }) => {
             ctx.progress.set_target(&host, port);
-            refuse(
-                ctx,
-                Stage::Method,
-                StatusCode::NOT_IMPLEMENTED,
-                "forwarding is not supported",
-            )
+            if !forward::chunked_or_none(req.headers()) {
+                return refuse(
+                    ctx,
+                    Stage::Head,
+                    StatusCode::NOT_IMPLEMENTED,
+                    "unsupported transfer-coding",
+                );
+            }
+            let proxy_req = proxy_request(&req, RequestKind::Forward, host, port, Some(uri), ctx);
+            let (admission, proxy_req) = match decide(proxy_req, state).await {
+                Ok(admitted) => admitted,
+                Err(resp) => return *resp,
+            };
+            let ProxyRequest {
+                host, port, uri, ..
+            } = proxy_req;
+            let Some(uri) = uri else {
+                return response(StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
+            };
+            forward::forward(req, Classified::Forward { host, port, uri }, admission, ctx).await
         }
         Ok(Classified::Tunnel { host, port }) => {
             ctx.progress.set_target(&host, port);
-            tunnel(req, host, port, state).await
-        }
-    }
-}
-
-async fn tunnel(
-    mut req: Request<Incoming>,
-    host: String,
-    port: u16,
-    state: &ConnState,
-) -> Response<Body> {
-    let ctx = &state.ctx;
-    let b = ctx.config.bounds();
-    let credential = req
-        .headers()
-        .get(PROXY_AUTHORIZATION)
-        .and_then(|v| decode_basic(v.as_bytes()));
-    let proxy_req = ProxyRequest {
-        kind: RequestKind::Tunnel,
-        host,
-        port,
-        method: Method::CONNECT,
-        uri: None,
-        peer: ctx.peer.clone(),
-        credential,
-    };
-    ctx.progress.reached(Stage::Policy);
-    let decided = timeout(b.decide, ctx.seams.policy.decide(&proxy_req)).await;
-    let ProxyRequest { host, .. } = proxy_req;
-    let Ok(decision) = decided else {
-        return refuse(
-            ctx,
-            Stage::Policy,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "policy decision timed out",
-        );
-    };
-    match decision {
-        Decision::Challenge { realm } => challenge(state, &realm),
-        Decision::Refuse { status, reason } => refuse(ctx, Stage::Policy, clamp(status), &reason),
-        Decision::Admit(admission) => {
+            let proxy_req = proxy_request(&req, RequestKind::Tunnel, host, port, None, ctx);
+            let (admission, ProxyRequest { host, .. }) = match decide(proxy_req, state).await {
+                Ok(admitted) => admitted,
+                Err(resp) => return *resp,
+            };
+            let mut req = req;
             let upgrade = hyper::upgrade::on(&mut req);
             admitted(state, &host, port, admission, upgrade).await
         }
     }
+}
+
+fn proxy_request(
+    req: &Request<Incoming>,
+    kind: RequestKind,
+    host: String,
+    port: u16,
+    uri: Option<Uri>,
+    ctx: &ConnCtx,
+) -> ProxyRequest {
+    let credential = req
+        .headers()
+        .get(PROXY_AUTHORIZATION)
+        .and_then(|v| decode_basic(v.as_bytes()));
+    ProxyRequest {
+        kind,
+        host,
+        port,
+        method: req.method().clone(),
+        uri,
+        peer: ctx.peer.clone(),
+        credential,
+    }
+}
+
+async fn decide(
+    proxy_req: ProxyRequest,
+    state: &ConnState,
+) -> Result<(Admission, ProxyRequest), Box<Response<Body>>> {
+    let ctx = &state.ctx;
+    ctx.progress.reached(Stage::Policy);
+    let decided = timeout(
+        ctx.config.bounds().decide,
+        ctx.seams.policy.decide(&proxy_req),
+    )
+    .await;
+    let Ok(decision) = decided else {
+        return Err(Box::new(refuse(
+            ctx,
+            Stage::Policy,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "policy decision timed out",
+        )));
+    };
+    match decision {
+        Decision::Challenge { realm } => Err(Box::new(challenge(state, &realm))),
+        Decision::Refuse { status, reason } => {
+            Err(Box::new(refuse(ctx, Stage::Policy, clamp(status), &reason)))
+        }
+        Decision::Admit(admission) => Ok((admission, proxy_req)),
+    }
+}
+
+/// Takes the admission's capacity slot; a chained route is refused until it is supported.
+pub(crate) fn take_slot(
+    ctx: &ConnCtx,
+    ticket: Ticket,
+    key: &CapacityKey,
+    route: &Route,
+) -> Result<Slot, Box<Response<Body>>> {
+    ctx.progress.set_ticket(ticket);
+    ctx.progress.reached(Stage::Capacity);
+    let Some(slot) = ctx.seams.capacity.admit(key) else {
+        return Err(Box::new(refuse(
+            ctx,
+            Stage::Capacity,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "over capacity",
+        )));
+    };
+    if let Route::Chain(_) = route {
+        return Err(Box::new(refuse(
+            ctx,
+            Stage::Chain,
+            StatusCode::BAD_GATEWAY,
+            "chained routes are not supported",
+        )));
+    }
+    Ok(slot)
 }
 
 fn challenge(state: &ConnState, realm: &str) -> Response<Body> {
@@ -331,24 +507,10 @@ async fn admitted(
         revocation,
         route,
     } = admission;
-    ctx.progress.set_ticket(ticket.clone());
-    ctx.progress.reached(Stage::Capacity);
-    let Some(slot) = ctx.seams.capacity.admit(&capacity_key) else {
-        return refuse(
-            ctx,
-            Stage::Capacity,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "over capacity",
-        );
+    let slot = match take_slot(ctx, ticket.clone(), &capacity_key, &route) {
+        Ok(slot) => slot,
+        Err(resp) => return *resp,
     };
-    if let Route::Chain(_) = route {
-        return refuse(
-            ctx,
-            Stage::Chain,
-            StatusCode::BAD_GATEWAY,
-            "chained routes are not supported",
-        );
-    }
     let upstream = match connect::direct(host, port, &ticket, ctx).await {
         Ok(upstream) => upstream,
         Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),

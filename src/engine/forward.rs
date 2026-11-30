@@ -1,0 +1,768 @@
+//! Plain-HTTP forwarding: the rewrite, the upstream exchange and the bodies the watchdog clocks.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, VIA};
+use http::uri::PathAndQuery;
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+};
+use http_body_util::Full;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::client::conn::http1 as client;
+use hyper_util::rt::TokioIo;
+use tokio::time::{timeout, Instant};
+
+use super::target::Classified;
+use super::{connect, ConnCtx};
+use crate::config::Bounds;
+use crate::discipline::{Deadlines, Expiry, Slot};
+use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
+use crate::revocation::Revocation;
+use crate::seams::{Admission, Hop, RequestKind};
+
+/// How the rewritten request names its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetForm {
+    Origin,
+    #[allow(dead_code)]
+    Absolute,
+}
+
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "upgrade",
+    "transfer-encoding",
+];
+
+fn strip_hop_by_hop(headers: &mut HeaderMap, keep_length: bool) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim_ascii()).ok())
+        .filter(|n| *n != HOST)
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    if !keep_length {
+        headers.remove(CONTENT_LENGTH);
+    }
+}
+
+fn host_value(host: &str, port: u16) -> Option<HeaderValue> {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let value = if port == 80 {
+        host
+    } else {
+        format!("{host}:{port}")
+    };
+    HeaderValue::from_str(&value).ok()
+}
+
+fn origin_form(uri: &Uri) -> Uri {
+    let path = Some(uri.path())
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/");
+    let pq = match uri.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    };
+    PathAndQuery::try_from(pq)
+        .map(Uri::from)
+        .unwrap_or_else(|_| Uri::from_static("/"))
+}
+
+/// Rewrites a forwarded request's head for the origin at `host`:`port`.
+pub(crate) fn rewrite_request(
+    parts: &mut http::request::Parts,
+    host: &str,
+    port: u16,
+    form: TargetForm,
+    hop: &dyn Hop,
+) {
+    if form == TargetForm::Origin {
+        parts.uri = origin_form(&parts.uri);
+    }
+    parts.version = Version::HTTP_11;
+    strip_hop_by_hop(&mut parts.headers, false);
+    parts.headers.remove(HOST);
+    if let Some(value) = host_value(host, port) {
+        parts.headers.insert(HOST, value);
+    }
+    parts.headers.append(VIA, hop.via());
+}
+
+/// Rewrites an origin's response head for the client; a `HEAD` response keeps its `Content-Length`.
+pub(crate) fn rewrite_response(
+    parts: &mut http::response::Parts,
+    request_method: &Method,
+    hop: &dyn Hop,
+) {
+    parts.version = Version::HTTP_11;
+    strip_hop_by_hop(&mut parts.headers, request_method == Method::HEAD);
+    parts.headers.append(VIA, hop.via());
+}
+
+/// Whether `headers` name no transfer coding, or only `chunked`.
+pub(crate) fn chunked_or_none(headers: &HeaderMap) -> bool {
+    let mut codings = headers.get_all(TRANSFER_ENCODING).iter();
+    match (codings.next(), codings.next()) {
+        (None, _) => true,
+        (Some(only), None) => only
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"chunked"),
+        _ => false,
+    }
+}
+
+/// One exchange's deadlines and end, shared by its two bodies and the watchdog.
+pub(crate) struct ExchangeClock {
+    state: Mutex<ClockState>,
+}
+
+struct ClockState {
+    deadlines: Deadlines,
+    end: Option<CloseReason>,
+}
+
+impl ExchangeClock {
+    pub(crate) fn new(start: Instant, b: &Bounds) -> ExchangeClock {
+        ExchangeClock {
+            state: Mutex::new(ClockState {
+                deadlines: Deadlines::new(start, b.idle, b.stall, b.lifetime),
+                end: None,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, ClockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn passed(&self, dir: Direction, now: Instant) {
+        let d = &mut self.state().deadlines;
+        d.progressed(now);
+        d.waiting(dir, now);
+    }
+
+    fn taken(&self, dir: Direction, now: Instant) {
+        let d = &mut self.state().deadlines;
+        d.wrote(dir, now);
+        d.drained(dir);
+    }
+
+    fn settled(&self, dir: Direction) {
+        self.state().deadlines.drained(dir);
+    }
+
+    /// Records why the exchange ended; `false` if it had already ended.
+    fn finish(&self, reason: CloseReason) -> bool {
+        let mut s = self.state();
+        if s.end.is_some() {
+            return false;
+        }
+        s.end = Some(reason);
+        true
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.state().end.is_some()
+    }
+
+    pub(crate) fn next(&self) -> Instant {
+        self.state().deadlines.next()
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> Option<Expiry> {
+        self.state().deadlines.expired(now)
+    }
+
+    pub(crate) fn drain_by(&self, at: Instant) {
+        self.state().deadlines.drain_by(at);
+    }
+}
+
+/// Ends the exchange once: records its `Closed` and clears its labels.
+pub(crate) fn conclude(ctx: &ConnCtx, clock: &ExchangeClock, reason: CloseReason) {
+    if clock.finish(reason) {
+        if let Some(kind) = ctx.progress.close_counted(reason) {
+            ctx.record(kind);
+        }
+        ctx.progress.forget();
+    }
+}
+
+/// A forwarded body: counts and clocks each frame it passes.
+pub(crate) struct Metered {
+    inner: Incoming,
+    ctx: ConnCtx,
+    clock: Arc<ExchangeClock>,
+    dir: Direction,
+    held: bool,
+    ended: bool,
+}
+
+impl Metered {
+    fn new(inner: Incoming, ctx: &ConnCtx, clock: &Arc<ExchangeClock>, dir: Direction) -> Metered {
+        Metered {
+            inner,
+            ctx: ctx.clone(),
+            clock: Arc::clone(clock),
+            dir,
+            held: false,
+            ended: false,
+        }
+    }
+
+    fn failed(&self) -> CloseReason {
+        match self.dir {
+            Direction::Up => CloseReason::PeerClosed,
+            Direction::Down => CloseReason::UpstreamClosed,
+        }
+    }
+}
+
+impl Body for Metered {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let this = self.get_mut();
+        let now = Instant::now();
+        if std::mem::take(&mut this.held) {
+            this.clock.taken(this.dir, now);
+        }
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref().filter(|d| !d.is_empty()) {
+                    this.ctx.progress.moved(this.dir, data.len());
+                    this.clock.passed(this.dir, now);
+                    this.held = true;
+                }
+            }
+            Poll::Ready(Some(Err(_))) => conclude(&this.ctx, &this.clock, this.failed()),
+            Poll::Ready(None) => this.ended = true,
+            Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        self.clock.settled(self.dir);
+        if self.dir == Direction::Down && (self.ended || self.inner.is_end_stream()) {
+            conclude(&self.ctx, &self.clock, CloseReason::Done);
+        }
+    }
+}
+
+/// The body of every response the engine sends: a fixed reply or a relayed origin body.
+pub(crate) struct ForwardBody(Kind);
+
+enum Kind {
+    Fixed(Full<Bytes>),
+    Relayed(Metered),
+}
+
+impl ForwardBody {
+    pub(crate) fn fixed(bytes: Bytes) -> ForwardBody {
+        ForwardBody(Kind::Fixed(Full::new(bytes)))
+    }
+}
+
+fn never(e: Infallible) -> hyper::Error {
+    match e {}
+}
+
+impl Body for ForwardBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        match &mut self.get_mut().0 {
+            Kind::Fixed(f) => Pin::new(f)
+                .poll_frame(cx)
+                .map(|o| o.map(|r| r.map_err(never))),
+            Kind::Relayed(m) => Pin::new(m).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.0 {
+            Kind::Fixed(f) => f.is_end_stream(),
+            Kind::Relayed(m) => m.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.0 {
+            Kind::Fixed(f) => f.size_hint(),
+            Kind::Relayed(m) => m.size_hint(),
+        }
+    }
+}
+
+pub(crate) type ClientConn = Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>;
+
+/// What `forward` hands the connection task's watchdog.
+pub(crate) struct Exchange {
+    pub conn: ClientConn,
+    pub clock: Arc<ExchangeClock>,
+    pub revocation: Revocation,
+    pub slot: Slot,
+}
+
+fn plain(status: StatusCode, reason: &'static str) -> Response<ForwardBody> {
+    let mut resp = Response::new(ForwardBody::fixed(Bytes::from_static(reason.as_bytes())));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+/// Forwards one admitted request and returns the origin's response, or the engine's refusal.
+pub(crate) async fn forward(
+    req: Request<Incoming>,
+    target: Classified,
+    admission: Admission,
+    ctx: &ConnCtx,
+) -> Response<ForwardBody> {
+    let Classified::Forward { host, port, .. } = target else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "not a forward request");
+    };
+    let b = ctx.config.bounds();
+    let Admission {
+        ticket,
+        capacity_key,
+        revocation,
+        route,
+    } = admission;
+    let slot = match super::service::take_slot(ctx, ticket.clone(), &capacity_key, &route) {
+        Ok(slot) => slot,
+        Err(resp) => return *resp,
+    };
+    let upstream = match connect::direct(&host, port, &ticket, ctx).await {
+        Ok(upstream) => upstream,
+        Err(r) => return super::service::refuse(ctx, r.stage, r.status, &r.reason),
+    };
+    let handshake = client::Builder::new()
+        .max_buf_size(b.head_max_bytes)
+        .max_headers(b.head_max_count)
+        .handshake::<_, Metered>(TokioIo::new(upstream))
+        .await;
+    let Ok((mut sender, conn)) = handshake else {
+        return super::service::refuse(
+            ctx,
+            Stage::Connect,
+            StatusCode::BAD_GATEWAY,
+            "upstream handshake failed",
+        );
+    };
+    ctx.progress.open();
+    ctx.record(EventKind::Opened {
+        kind: RequestKind::Forward,
+        route: RouteKind::Direct,
+    });
+    let clock = Arc::new(ExchangeClock::new(Instant::now(), b));
+    let method = req.method().clone();
+    let (mut parts, body) = req.into_parts();
+    rewrite_request(
+        &mut parts,
+        &host,
+        port,
+        TargetForm::Origin,
+        ctx.seams.hop.as_ref(),
+    );
+    let body = Metered::new(body, ctx, &clock, Direction::Up);
+    if !body.is_end_stream() && body.size_hint().exact().is_none() {
+        parts
+            .headers
+            .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
+    let _ = ctx
+        .exchanges
+        .send(Exchange {
+            conn: Box::pin(conn),
+            clock: Arc::clone(&clock),
+            revocation,
+            slot,
+        })
+        .await;
+    let answered = timeout(
+        b.upstream_head,
+        sender.send_request(Request::from_parts(parts, body)),
+    )
+    .await;
+    drop(sender);
+    let resp = match answered {
+        Err(_) => {
+            conclude(ctx, &clock, CloseReason::Io(std::io::ErrorKind::TimedOut));
+            return plain(StatusCode::GATEWAY_TIMEOUT, "upstream head timed out");
+        }
+        Ok(Err(_)) => {
+            conclude(ctx, &clock, CloseReason::UpstreamClosed);
+            return plain(StatusCode::BAD_GATEWAY, "upstream failed");
+        }
+        Ok(Ok(resp)) => resp,
+    };
+    if !chunked_or_none(resp.headers()) {
+        conclude(
+            ctx,
+            &clock,
+            CloseReason::Io(std::io::ErrorKind::InvalidData),
+        );
+        return plain(StatusCode::BAD_GATEWAY, "unsupported transfer-coding");
+    }
+    let (mut parts, body) = resp.into_parts();
+    rewrite_response(&mut parts, &method, ctx.seams.hop.as_ref());
+    Response::from_parts(
+        parts,
+        ForwardBody(Kind::Relayed(Metered::new(
+            body,
+            ctx,
+            &clock,
+            Direction::Down,
+        ))),
+    )
+}
+
+#[cfg(feature = "fuzzing")]
+struct FuzzHop;
+
+#[cfg(feature = "fuzzing")]
+impl Hop for FuzzHop {
+    fn via(&self) -> HeaderValue {
+        HeaderValue::from_static("1.1 fuzz")
+    }
+
+    fn forwarded_for(&self) -> Option<HeaderValue> {
+        None
+    }
+
+    fn attribution(&self, _ticket: &crate::seams::Ticket) -> Option<(HeaderName, HeaderValue)> {
+        None
+    }
+}
+
+/// Parses `bytes` as a request head and rewrites it both ways; panics if a hop-by-hop header survives.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_rewrite(bytes: &[u8]) {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    if !matches!(req.parse(bytes), Ok(httparse::Status::Complete(_))) {
+        return;
+    }
+    let mut map = HeaderMap::new();
+    for h in req.headers.iter() {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(h.name.as_bytes()),
+            HeaderValue::from_bytes(h.value),
+        ) {
+            map.append(name, value);
+        }
+    }
+    let uri = req
+        .path
+        .and_then(|p| p.parse::<Uri>().ok())
+        .unwrap_or_else(|| Uri::from_static("/"));
+    for form in [TargetForm::Origin, TargetForm::Absolute] {
+        let mut request = Request::new(());
+        *request.uri_mut() = uri.clone();
+        *request.headers_mut() = map.clone();
+        let (mut parts, ()) = request.into_parts();
+        rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop);
+        assert_eq!(parts.headers.get_all(HOST).iter().count(), 1);
+        assert_clean(&parts.headers, false);
+        if form == TargetForm::Origin {
+            assert!(parts.uri.authority().is_none() && parts.uri.path().starts_with('/'));
+        }
+    }
+    for method in [Method::GET, Method::HEAD] {
+        let mut response = Response::new(());
+        *response.headers_mut() = map.clone();
+        let (mut parts, ()) = response.into_parts();
+        rewrite_response(&mut parts, &method, &FuzzHop);
+        assert_clean(&parts.headers, method == Method::HEAD);
+    }
+}
+
+#[cfg(feature = "fuzzing")]
+fn assert_clean(headers: &HeaderMap, head: bool) {
+    for name in HOP_BY_HOP {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    assert!(!headers.contains_key(http::header::PROXY_AUTHORIZATION));
+    assert!(head || !headers.contains_key(CONTENT_LENGTH));
+    assert!(headers.get_all(VIA).iter().any(|v| v == "1.1 fuzz"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::Ticket;
+
+    struct TestHop;
+
+    impl Hop for TestHop {
+        fn via(&self) -> HeaderValue {
+            HeaderValue::from_static("1.1 engine")
+        }
+
+        fn forwarded_for(&self) -> Option<HeaderValue> {
+            None
+        }
+
+        fn attribution(&self, _ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
+            None
+        }
+    }
+
+    fn request(uri: &str, headers: &[(&str, &str)]) -> http::request::Parts {
+        let mut b = Request::builder().uri(uri).version(Version::HTTP_10);
+        for (n, v) in headers {
+            b = b.header(*n, *v);
+        }
+        b.body(()).unwrap().into_parts().0
+    }
+
+    fn values(h: &HeaderMap, name: &str) -> Vec<String> {
+        h.get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn origin_form_keeps_path_and_query() {
+        for (uri, want) in [
+            ("http://a.test/x/y?q=1&r", "/x/y?q=1&r"),
+            ("http://a.test", "/"),
+            ("http://a.test/", "/"),
+            ("http://a.test?q", "/?q"),
+            ("http://a.test:81/%2e/", "/%2e/"),
+        ] {
+            let mut p = request(uri, &[]);
+            rewrite_request(&mut p, "a.test", 81, TargetForm::Origin, &TestHop);
+            assert_eq!(p.uri.to_string(), want, "{uri}");
+            assert!(p.uri.authority().is_none());
+        }
+    }
+
+    #[test]
+    fn absolute_form_is_kept() {
+        let mut p = request("http://a.test:81/x?q", &[]);
+        rewrite_request(&mut p, "a.test", 81, TargetForm::Absolute, &TestHop);
+        assert_eq!(p.uri.to_string(), "http://a.test:81/x?q");
+    }
+
+    #[test]
+    fn host_is_built_from_host_and_port() {
+        for (host, port, want) in [
+            ("a.test", 80, "a.test"),
+            ("a.test", 8080, "a.test:8080"),
+            ("::1", 80, "[::1]"),
+            ("2001:db8::1", 443, "[2001:db8::1]:443"),
+            ("192.0.2.1", 1, "192.0.2.1:1"),
+        ] {
+            let mut p = request("http://x/", &[("host", "evil.test"), ("host", "b")]);
+            rewrite_request(&mut p, host, port, TargetForm::Origin, &TestHop);
+            assert_eq!(values(&p.headers, "host"), vec![want], "{host}");
+        }
+    }
+
+    #[test]
+    fn request_hop_by_hop_headers_are_removed() {
+        let mut p = request(
+            "http://x/",
+            &[
+                ("connection", "keep-alive, X-A ,x-b"),
+                ("connection", "host,\u{20}x-c"),
+                ("x-a", "1"),
+                ("x-b", "1"),
+                ("x-c", "1"),
+                ("x-d", "kept"),
+                ("proxy-connection", "keep-alive"),
+                ("keep-alive", "5"),
+                ("proxy-authorization", "Basic eA=="),
+                ("proxy-authenticate", "Basic"),
+                ("te", "trailers"),
+                ("trailer", "x"),
+                ("upgrade", "h2c"),
+                ("content-length", "5"),
+                ("transfer-encoding", "chunked"),
+                ("via", "1.0 a"),
+            ],
+        );
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop);
+        let mut names: Vec<_> = p.headers.keys().map(|k| k.as_str().to_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["host", "via", "x-d"]);
+        assert_eq!(values(&p.headers, "via"), vec!["1.0 a", "1.1 engine"]);
+        assert_eq!(p.version, Version::HTTP_11);
+    }
+
+    #[test]
+    fn response_hop_by_hop_headers_are_removed() {
+        let response = |headers: &[(&str, &str)]| {
+            let mut b = Response::builder().version(Version::HTTP_10);
+            for (n, v) in headers {
+                b = b.header(*n, *v);
+            }
+            b.body(()).unwrap().into_parts().0
+        };
+        let all = [
+            ("connection", "x-a"),
+            ("x-a", "1"),
+            ("x-d", "kept"),
+            ("keep-alive", "5"),
+            ("proxy-connection", "close"),
+            ("proxy-authenticate", "Basic"),
+            ("proxy-authorization", "Basic eA=="),
+            ("te", "trailers"),
+            ("trailer", "x"),
+            ("upgrade", "h2c"),
+            ("transfer-encoding", "chunked"),
+            ("content-length", "5"),
+        ];
+        let mut p = response(&all);
+        rewrite_response(&mut p, &Method::GET, &TestHop);
+        let mut names: Vec<_> = p.headers.keys().map(|k| k.as_str().to_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["via", "x-d"]);
+        assert_eq!(p.version, Version::HTTP_11);
+
+        let mut p = response(&all);
+        rewrite_response(&mut p, &Method::HEAD, &TestHop);
+        assert_eq!(values(&p.headers, "content-length"), vec!["5"]);
+        assert!(!p.headers.contains_key(TRANSFER_ENCODING));
+    }
+
+    #[test]
+    fn connection_tokens_that_are_not_names_are_ignored() {
+        let mut p = request(
+            "http://x/",
+            &[("connection", ",, bad name,\t"), ("x-d", "1")],
+        );
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop);
+        assert!(p.headers.contains_key("x-d"));
+    }
+
+    #[test]
+    fn only_a_single_chunked_coding_is_accepted() {
+        let map = |values: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in values {
+                h.append(TRANSFER_ENCODING, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        for ok in [&[][..], &["chunked"], &["Chunked"], &[" chunked "]] {
+            assert!(chunked_or_none(&map(ok)), "{ok:?}");
+        }
+        for bad in [
+            &["gzip, chunked"][..],
+            &["gzip"],
+            &["chunked", "chunked"],
+            &["chunked, chunked"],
+            &["identity"],
+            &[""],
+        ] {
+            assert!(!chunked_or_none(&map(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_clock_ends_once_and_clocks_frames() {
+        let b = crate::config::Bounds {
+            head_read: std::time::Duration::from_secs(1),
+            head_max_bytes: 8192,
+            head_max_count: 10,
+            decide: std::time::Duration::from_secs(1),
+            challenges: 1,
+            resolve: std::time::Duration::from_secs(1),
+            connect: std::time::Duration::from_secs(1),
+            chain: std::time::Duration::from_secs(1),
+            upstream_head: std::time::Duration::from_secs(1),
+            idle: std::time::Duration::from_secs(50),
+            stall: std::time::Duration::from_secs(5),
+            lifetime: std::time::Duration::from_secs(100),
+            drain: std::time::Duration::from_secs(1),
+            copy_buffer: 1,
+            linger: std::time::Duration::from_secs(1),
+            lingering: 1,
+        };
+        let s = std::time::Duration::from_secs(1);
+        let t0 = Instant::now();
+        let c = ExchangeClock::new(t0, &b);
+        assert_eq!(c.next(), t0 + s * 50);
+        c.passed(Direction::Down, t0 + s);
+        assert_eq!(c.next(), t0 + s * 6);
+        assert_eq!(c.expired(t0 + s * 6), Some(Expiry::Stall(Direction::Down)));
+        c.taken(Direction::Down, t0 + s * 2);
+        assert_eq!(c.expired(t0 + s * 6), None);
+        assert_eq!(c.next(), t0 + s * 52);
+        c.passed(Direction::Up, t0 + s * 3);
+        c.settled(Direction::Up);
+        assert_eq!(c.expired(t0 + s * 10), None);
+        assert_eq!(c.next(), t0 + s * 53);
+        c.drain_by(t0 + s * 7);
+        assert_eq!(c.expired(t0 + s * 7), Some(Expiry::Drain));
+        assert!(!c.ended());
+        assert!(c.finish(CloseReason::Done));
+        assert!(c.ended());
+        assert!(!c.finish(CloseReason::PeerClosed));
+        assert_eq!(c.state().end, Some(CloseReason::Done));
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn fuzz_rewrite_takes_any_bytes() {
+        for input in [
+            &b""[..],
+            b"GET http://a.test/ HTTP/1.1\r\nProxy-Authorization: x\r\nConnection: proxy-authorization, host\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"GET * HTTP/1.1\r\nConnection: ,,\r\n\r\n",
+            b"\xff\xfe",
+        ] {
+            fuzz_rewrite(input);
+        }
+    }
+}

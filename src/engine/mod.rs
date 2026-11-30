@@ -1,6 +1,7 @@
 //! The engine: accept, admit, decide, connect and relay.
 
 mod connect;
+mod forward;
 mod service;
 pub(crate) mod target;
 
@@ -24,6 +25,8 @@ use crate::event::{CloseReason, Direction, Event, EventKind, Stage};
 use crate::peer::{Acceptor, Peer};
 use crate::seams::{Audit, Hop, Policy, Resolver, Screen, Ticket};
 
+#[cfg(feature = "fuzzing")]
+pub use forward::fuzz_rewrite;
 #[cfg(feature = "fuzzing")]
 pub use target::fuzz_classify;
 
@@ -65,6 +68,7 @@ pub(crate) struct ConnCtx {
     pub seams: Arc<Seams>,
     pub drain: DrainSignal,
     pub progress: Arc<ConnProgress>,
+    pub exchanges: mpsc::Sender<forward::Exchange>,
 }
 
 /// How far a connection got, read by the supervisor if its task panics or is aborted.
@@ -269,18 +273,21 @@ impl Engine {
             match accepted {
                 Ok((stream, peer)) => {
                     pause = PAUSE_MIN;
+                    let (exchanges, handed) = mpsc::channel(1);
                     let ctx = ConnCtx {
                         peer,
                         config: Arc::clone(&inner.config),
                         seams: Arc::clone(&inner.seams),
                         drain: inner.drain.signal(),
                         progress: Arc::new(ConnProgress::default()),
+                        exchanges,
                     };
                     let conn: ConnFuture = Box::pin(service::run(
                         stream,
                         ctx.clone(),
                         inner.http.clone(),
                         Arc::clone(&inner.lingering),
+                        handed,
                     ));
                     let _ = tx.send((conn, ctx));
                 }

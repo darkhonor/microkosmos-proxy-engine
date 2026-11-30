@@ -557,19 +557,6 @@ async fn refused_forward_method_is_405() {
 }
 
 #[tokio::test]
-async fn forwarding_is_501_until_supported() {
-    let h = harness(Opts::default()).await;
-    let (code, _) = refused_with(&h, b"GET http://x.test/ HTTP/1.1\r\nHost: x.test\r\n\r\n").await;
-    assert_eq!(code, 501);
-    let e = h.audit.wait_refused().await;
-    assert_eq!(
-        refused(&e),
-        Some((Stage::Method, Some(501), "forwarding is not supported"))
-    );
-    assert_eq!(e.target, Some(("x.test".to_string(), 80)));
-}
-
-#[tokio::test]
 async fn a_chain_route_is_502_until_supported() {
     let h = harness(Opts {
         policy: ScriptedPolicy::new(vec![Decision::Admit(Admission {
