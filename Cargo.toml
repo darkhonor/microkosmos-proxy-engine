@@ -10,26 +10,31 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# 1.47: task::coop::poll_proceed, the newest tokio API the engine uses, first shipped in 1.47.0.
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 # The engine relies on hyper 1.11 behaviour: http1::Builder::max_headers and header_read_timeout (with a timer),
 # Error::is_timeout/is_parse_too_large, and the 431/414/400 head-phase responses, all verified against 1.11.0.
 hyper = { version = "1.11", default-features = false, features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# 0.1.2: rt::TokioTimer, which header_read_timeout needs, first shipped in 0.1.2.
+hyper-util = { version = "0.1.2", default-features = false, features = ["tokio"] }
 http = "1"
+# 0.1: Full over http-body 1, present since 0.1.0; 0.x minors break API.
 http-body-util = "0.1"
-bytes = "1"
+# 1.2.1: the oldest bytes tokio 1.47 accepts; below it the direct-minimal-versions build does not resolve.
+bytes = "1.2.1"
 # 0.6: 0.x minors break API; SockRef and TcpKeepalive::with_interval are used as 0.6 spells them.
 socket2 = "0.6"
 zeroize = "1"
 # 0.22: 0.x minors break API; the code is written against 0.22's Engine API (decode_slice, encode_slice).
 base64 = "0.22"
-# 0.2: the only line; supplies the errno constants (EMFILE, ENFILE, ENOBUFS, ENOMEM) that mark an accept error transient.
-libc = "0.2"
-# 1: a 2.x may change Response::new over a caller-sized header array, which bounds the chained proxy's reply head.
-httparse = "1"
+# 0.2.172: the errno constants that mark an accept error transient, at the oldest libc tokio 1.47 accepts.
+libc = "0.2.172"
+# 1.9: Response::new over a caller-sized header array bounds the chained reply head; 1.9 is hyper 1.11's own floor.
+httparse = "1.9"
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
+# 1.47: as the dependency; test-util adds the paused clock the discipline tests use.
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
 
 [features]
 fuzzing = []
