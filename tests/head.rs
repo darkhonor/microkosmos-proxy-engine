@@ -190,7 +190,7 @@ async fn garbage_head_is_400_and_recorded() {
 }
 
 #[tokio::test]
-async fn a_quiet_keepalive_is_not_a_refusal() {
+async fn a_quiet_keepalive_timeout_is_recorded() {
     let mut b = bounds();
     b.head_read = Duration::from_millis(300);
     let h = harness(Opts {
@@ -203,8 +203,14 @@ async fn a_quiet_keepalive_is_not_a_refusal() {
     let (head, _) = read_response(&mut s).await;
     assert_eq!(status(&head), 407);
     assert!(read_to_close(&mut s).await.is_empty());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(h.audit.kinds(), vec![EventKind::Challenged]);
+    h.audit.wait_refused().await;
+    let kinds = h.audit.kinds();
+    assert_eq!(kinds.len(), 2, "{kinds:#?}");
+    assert_eq!(kinds[0], EventKind::Challenged);
+    assert_eq!(
+        refused(&h.audit.events()[1]),
+        Some((Stage::Head, None, "head timed out"))
+    );
 }
 
 #[tokio::test]

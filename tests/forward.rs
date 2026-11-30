@@ -1505,15 +1505,23 @@ async fn a_later_head_that_times_out_part_read_is_recorded() {
 }
 
 #[tokio::test]
-async fn a_silent_keepalive_after_a_forward_records_nothing() {
+async fn a_silent_keepalive_after_a_forward_is_recorded() {
     let h = after_one_forward(b"").await;
     let kinds = h.audit.kinds();
     assert!(
         matches!(
             &kinds[..],
-            [EventKind::Opened { .. }, EventKind::Closed { .. }]
+            [
+                EventKind::Opened { .. },
+                EventKind::Closed { .. },
+                EventKind::Refused { .. }
+            ]
         ),
         "{kinds:#?}"
+    );
+    assert_eq!(
+        refused(&h.audit.events()[2]),
+        Some((Stage::Head, None, "head timed out"))
     );
 }
 
@@ -1541,7 +1549,7 @@ async fn a_later_head_pipelined_with_the_first_that_times_out_is_recorded() {
 }
 
 #[tokio::test]
-async fn a_silent_keepalive_after_a_body_records_nothing() {
+async fn a_silent_keepalive_after_a_body_is_recorded() {
     let (o, _rx) = recording_origin(OK_HELLO).await;
     let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
     opts.bounds.head_read = Duration::from_millis(300);
@@ -1564,8 +1572,16 @@ async fn a_silent_keepalive_after_a_body_records_nothing() {
     assert!(
         matches!(
             &kinds[..],
-            [EventKind::Opened { .. }, EventKind::Closed { .. }]
+            [
+                EventKind::Opened { .. },
+                EventKind::Closed { .. },
+                EventKind::Refused { .. }
+            ]
         ),
         "{kinds:#?}"
+    );
+    assert_eq!(
+        refused(&h.audit.events()[2]),
+        Some((Stage::Head, None, "head timed out"))
     );
 }

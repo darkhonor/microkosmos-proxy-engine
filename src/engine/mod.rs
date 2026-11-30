@@ -78,7 +78,6 @@ pub(crate) struct ConnCtx {
 /// How far a connection got, read by the supervisor if its task panics or is aborted.
 #[derive(Default)]
 pub(crate) struct ConnProgress {
-    pub reads: wire::Reads,
     opened: AtomicBool,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
@@ -116,16 +115,10 @@ impl ConnProgress {
         l.stage = Some(Stage::Head);
         l.ticket = None;
         l.target = None;
-        drop(l);
-        self.reads.ended();
     }
 
     pub(crate) fn is_open(&self) -> bool {
         self.opened.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn is_quiet(&self) -> bool {
-        self.reads.quiet()
     }
 
     pub(crate) fn open(&self) {
