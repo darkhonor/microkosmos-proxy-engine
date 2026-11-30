@@ -2,6 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
 mod credential;
+mod event;
+mod peer;
+mod revocation;
+mod seams;
 
+pub use config::{Bounds, ConfigError, EngineConfig, UpstreamProxy};
 pub use credential::Credential;
+pub use event::{CloseReason, Direction, Event, EventKind, RouteKind, Stage};
+pub use peer::{Acceptor, Peer, PeerAddr, TcpAcceptor};
+pub use revocation::{revocation, Revocation, RevokeReason, Revoker};
+pub use seams::{
+    Admission, Audit, BoxFuture, CapacityKey, Decision, Hop, Policy, ProxyCredential, ProxyRequest,
+    PublicOnly, RequestKind, Resolver, Route, Screen, SystemResolver, Ticket, UpstreamId,
+};
