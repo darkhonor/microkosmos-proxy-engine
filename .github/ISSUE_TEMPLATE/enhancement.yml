@@ -1,0 +1,19 @@
+name: Enhancement
+description: A change to behavior or scope.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem, not the solution
+    validations: { required: true }
+  - type: input
+    id: consumer
+    attributes:
+      label: Which consumer needs it
+      placeholder: Maknae, Microkosmos, or another
+  - type: textarea
+    id: guarantees
+    attributes:
+      label: Seam, API and guarantee impact
+      description: Does this add or widen a seam, change a public type, add a blocking step (which needs a bound) or an outcome (which needs an audit event)? Say which.

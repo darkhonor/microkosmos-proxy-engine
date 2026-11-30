@@ -1,0 +1,32 @@
+name: Bug report
+description: A defect, with the reproduction first.
+labels: [bug]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest sequence that shows the defect, ideally the exact bytes the client sent and what the origin or upstream proxy answered. A failing test is best (AGENTS.md, principle 8).
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected versus observed
+      description: What the client saw, and the audit events the consumer recorded.
+    validations: { required: true }
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Linux amd64 / arm64, or macOS Apple Silicon; distribution and version
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+    validations: { required: true }
+  - type: textarea
+    id: seams
+    attributes:
+      label: Seams and bounds
+      description: Which Policy, Resolver and Screen you ran (the bundled ones or your own), and the Bounds values that matter.
