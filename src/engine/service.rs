@@ -118,7 +118,7 @@ where
     match (pending, ended) {
         (Some(pending), _) => relay::<S>(pending, ctx).await,
         (None, Err(e)) => {
-            if let Some((status, reason)) = head_refusal(&e, ctx.progress.has_headed()) {
+            if let Some((status, reason)) = head_refusal(&e, ctx.progress.is_quiet()) {
                 ctx.record(EventKind::Refused {
                     stage: Stage::Head,
                     status,
@@ -131,13 +131,13 @@ where
     CloseReason::PeerClosed
 }
 
-fn head_refusal(e: &hyper::Error, headed: bool) -> Option<(Option<StatusCode>, &'static str)> {
+fn head_refusal(e: &hyper::Error, quiet: bool) -> Option<(Option<StatusCode>, &'static str)> {
     if e.is_parse_too_large() {
         Some((None, "head too large"))
     } else if e.is_parse() {
         let status = hyper_answered(e).then_some(StatusCode::BAD_REQUEST);
         Some((status, "unparsable head"))
-    } else if e.is_timeout() && !headed {
+    } else if e.is_timeout() && !quiet {
         Some((None, "head timed out"))
     } else {
         None
@@ -397,7 +397,6 @@ async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
 
 async fn answer(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     let ctx = &state.ctx;
-    ctx.progress.headed();
     let classified = classify(
         req.method(),
         req.uri(),

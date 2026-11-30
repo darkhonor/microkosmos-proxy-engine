@@ -78,7 +78,7 @@ pub(crate) struct ConnCtx {
 /// How far a connection got, read by the supervisor if its task panics or is aborted.
 #[derive(Default)]
 pub(crate) struct ConnProgress {
-    headed: AtomicBool,
+    quiet: AtomicBool,
     opened: AtomicBool,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
@@ -110,8 +110,9 @@ impl ConnProgress {
         self.labels().ticket = Some(ticket);
     }
 
-    pub(crate) fn headed(&self) {
-        self.headed.store(true, Ordering::SeqCst);
+    /// The client sent bytes.
+    pub(crate) fn heard(&self) {
+        self.quiet.store(false, Ordering::SeqCst);
     }
 
     /// A request ended without opening a relay: its labels must not reach a later head's events.
@@ -120,14 +121,17 @@ impl ConnProgress {
         l.stage = Some(Stage::Head);
         l.ticket = None;
         l.target = None;
+        drop(l);
+        self.quiet.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn is_open(&self) -> bool {
         self.opened.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn has_headed(&self) -> bool {
-        self.headed.load(Ordering::SeqCst)
+    /// Whether a request has ended and the client has sent nothing since.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.quiet.load(Ordering::SeqCst)
     }
 
     pub(crate) fn open(&self) {
@@ -541,9 +545,7 @@ mod tests {
         assert_eq!(p.stage(), Stage::PeerCapacity);
         p.reached(Stage::Policy);
         assert_eq!(p.stage(), Stage::Policy);
-        assert!(!p.has_headed());
-        p.headed();
-        assert!(p.has_headed());
+        assert!(!p.is_quiet());
         p.set_target("h", 1);
         p.set_ticket(Ticket::new("t"));
         p.forget();
@@ -551,6 +553,9 @@ mod tests {
         assert_eq!((l.target.clone(), l.ticket.clone()), (None, None));
         drop(l);
         assert_eq!(p.stage(), Stage::Head);
+        assert!(p.is_quiet());
+        p.heard();
+        assert!(!p.is_quiet());
         assert!(!p.is_open());
         p.open();
         assert!(p.is_open());
