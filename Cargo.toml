@@ -1,0 +1,38 @@
+[package]
+name = "microkosmos-proxy-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+repository = "https://github.com/darkhonor/microkosmos-proxy-engine"
+description = "An HTTP/1.1 forward-proxy engine with injected policy, resolution, screening, audit and credential seams."
+readme = "README.md"
+publish = false
+
+[dependencies]
+# hyper 1.11 is the floor named by the design; the failure it prevents is not recorded there (see task report).
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+hyper = { version = "1.11", default-features = false, features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+socket2 = "0.6"
+zeroize = "1"
+base64 = "0.22"
+libc = "0.2"
+httparse = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
+
+[features]
+fuzzing = ["dep:httparse"]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
