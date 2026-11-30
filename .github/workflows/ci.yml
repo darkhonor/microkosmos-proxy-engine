@@ -78,12 +78,10 @@ jobs:
         with:
           workspaces: fuzz
       - run: cargo check --locked --manifest-path fuzz/Cargo.toml
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          manifest-path: fuzz/Cargo.toml
-          command: check
-          arguments: --locked
-          command-arguments: --config fuzz/deny.toml
+          tool: cargo-deny@0.19.8
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --locked check --config fuzz/deny.toml
 
   deny:
     runs-on: ubuntu-24.04
