@@ -30,6 +30,20 @@ engine.serve(TcpAcceptor::new(listener, None)).await?;
 
 Interop results are in [docs/interop.md](docs/interop.md); measurements are in [docs/benchmarks.md](docs/benchmarks.md).
 
+## Performance
+
+Measured against NGINX (with the `proxy_connect` module) and Squid on a 4-vCPU Rocky Linux 9 guest, over loopback, each cell the mean of two runs. Setup, configurations, method and every run are in [docs/benchmarks.md](docs/benchmarks.md#rocky-linux-9-the-engine-against-nginx-and-squid).
+
+| | Direct | Engine | NGINX 1.26.3 | Squid 5.5 |
+|---|---|---|---|---|
+| One-byte exchange through a new tunnel, median / p99 | 28.4 / 61.8 us | 79.5 / 121.7 us | 63.8 / 104.6 us | 115.0 / 191.9 us |
+| 1 GiB through one tunnel | 11.78 GiB/s | 4.78 GiB/s | 6.89 GiB/s | 4.91 GiB/s |
+| 256 concurrent tunnels x 16 MiB | 5.19 GiB/s | 3.14 GiB/s | 3.77 GiB/s | 2.42 GiB/s |
+| New tunnels per second, 64 concurrent clients | 105,961 | 39,022 | 51,666 | 36,994 |
+| Keeps a half-closed tunnel open | n/a | yes | no | no |
+
+NGINX is faster than the engine on every case today.
+
 ## Roadmap
 
 - Now: forward proxy, with optional chaining through upstream proxies.
