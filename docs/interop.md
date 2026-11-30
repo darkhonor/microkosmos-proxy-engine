@@ -4,7 +4,7 @@ Real clients against the engine, on loopback.
 
 ## Automated: `cargo test --test interop`
 
-Each test skips with a printed reason when its tool is not installed; the CI `interop` job has both.
+Each test skips with a printed reason when its tool is not installed, unless `INTEROP_REQUIRE=1`, which makes a missing tool a failure; the CI `interop` job sets it.
 
 | Test | What it proves |
 |---|---|

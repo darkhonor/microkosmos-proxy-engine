@@ -15,15 +15,38 @@ use tokio::net::TcpListener;
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn have(tool: &str) -> bool {
+    have_with(
+        tool,
+        std::env::var("INTEROP_REQUIRE").is_ok_and(|v| v == "1"),
+    )
+}
+
+/// Whether `tool` runs; a missing tool skips its test, or fails it when `required`.
+fn have_with(tool: &str, required: bool) -> bool {
     let ok = Command::new(tool)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
+    assert!(
+        ok || !required,
+        "`{tool}` is not installed and INTEROP_REQUIRE=1"
+    );
     if !ok {
         eprintln!("skipping: `{tool}` is not installed");
     }
     ok
+}
+
+#[test]
+fn a_missing_tool_skips() {
+    assert!(!have_with("microkosmos-no-such-tool", false));
+}
+
+#[test]
+#[should_panic(expected = "INTEROP_REQUIRE=1")]
+fn a_missing_tool_fails_when_required() {
+    have_with("microkosmos-no-such-tool", true);
 }
 
 fn clean(cmd: &mut Command) -> &mut Command {

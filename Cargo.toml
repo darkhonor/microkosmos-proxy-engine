@@ -18,10 +18,14 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
+# 0.6: 0.x minors break API; SockRef and TcpKeepalive::with_interval are used as 0.6 spells them.
 socket2 = "0.6"
 zeroize = "1"
+# 0.22: 0.x minors break API; the code is written against 0.22's Engine API (decode_slice, encode_slice).
 base64 = "0.22"
+# 0.2: the only line; supplies the errno constants (EMFILE, ENFILE, ENOBUFS, ENOMEM) that mark an accept error transient.
 libc = "0.2"
+# 1: a 2.x may change Response::new over a caller-sized header array, which bounds the chained proxy's reply head.
 httparse = "1"
 
 [dev-dependencies]

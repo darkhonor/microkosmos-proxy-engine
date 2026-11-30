@@ -1,10 +1,10 @@
 # microkosmos-proxy-engine
 
-An HTTP/1.1 forward-proxy engine. It parses and bounds proxy requests (`CONNECT` tunnels and absolute-form forward requests), and delegates every decision to injected seams: policy, name resolution, address screening, audit, credentials and upstream hops. The engine holds no configuration of its own, reads no files or environment, and performs no cryptography.
+An HTTP/1.1 forward-proxy engine. It parses and bounds proxy requests (`CONNECT` tunnels and absolute-form forward requests), and delegates every decision to injected seams: policy, capacity, name resolution, address screening, audit and upstream-hop headers. The engine holds no configuration of its own and performs no cryptography; its own code reads no files or environment (the bundled `SystemResolver` does, below).
 
 ## Usage
 
-A consumer implements `Policy` (and supplies the other seams) and serves an acceptor. The complete, compiled version is [`examples/allow_all.rs`](examples/allow_all.rs); `cargo run --example allow_all -- 127.0.0.1:3128` starts it.
+A consumer implements `Policy` (and supplies the other seams) and serves an acceptor. The complete, compiled version is [`examples/allow_all.rs`](examples/allow_all.rs); `cargo run --example allow_all -- 127.0.0.1:3128` starts it. A consumer also depends on the `http` crate, whose `HeaderName`, `HeaderValue`, `Method` and `StatusCode` appear in the seams.
 
 ```rust,ignore
 struct AllowAll;
@@ -26,7 +26,7 @@ let engine = Engine::new(config, seams); // seams.policy = Arc::new(AllowAll), .
 engine.serve(TcpAcceptor::new(listener, None)).await?;
 ```
 
-`Bounds` has no defaults: every timeout and size is the consumer's decision, and `EngineConfig::new` refuses a zero by field name.
+`Bounds` has no defaults: every timeout and size is the consumer's decision, and `EngineConfig::new` refuses, by field name, a zero and a duration above 100 years.
 
 Interop results are in [docs/interop.md](docs/interop.md); measurements are in [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -48,9 +48,9 @@ Interop results are in [docs/interop.md](docs/interop.md); measurements are in [
 - No zero-copy: tunnels are copied through a fixed buffer.
 - HTTP/1.1 only.
 - The upstream-proxy leg is plain TCP; an `https://` or Negotiate upstream cannot be chained yet.
-- hyper's head buffer holds a `Proxy-Authorization` value before the engine copies it into a zeroizing `Credential`.
-- The stall clock resets on any byte moved in a direction.
-- `SystemResolver` reads the host's resolver configuration (`/etc/hosts`, nsswitch, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`); a consumer that cannot accept that supplies its own `Resolver`.
+- hyper's head buffer holds a `Proxy-Authorization` value before the engine copies it into a zeroizing `Credential`. On a chained forward the upstream proxy's Basic value is also held, outside any zeroizing buffer, in the `HeaderMap` hyper's client sends.
+- The stall clock resets on any byte moved in a direction, so a one-byte trickle is bounded only by `lifetime`.
+- `SystemResolver` reads the host's resolver configuration (`/etc/hosts`, nsswitch, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`), and a lookup that times out keeps its blocking-pool thread until the system call returns; a consumer that cannot accept that supplies its own `Resolver`.
 - The loop guard covers the listener's port on the accepted local address, loopback addresses and the unspecified address; the host's other interface addresses are not covered.
 - One stalled address can use the whole connect stage: `connect` bounds the stage, not each attempt.
 
