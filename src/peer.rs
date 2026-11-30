@@ -56,6 +56,9 @@ pub trait Acceptor: Send + 'static {
 
     /// Waits for the next connection; `Err` means the listener failed, unless it is transient or a
     /// [`TcpAcceptor`] setup failure, which `serve` reports as `AcceptFailed` and survives.
+    ///
+    /// `serve` awaits each accept before the next, so per-connection async setup (a TLS handshake, say) must not run
+    /// in `accept`.
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(Self::Stream, Peer)>>;
 }
 

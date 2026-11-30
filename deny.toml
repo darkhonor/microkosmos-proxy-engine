@@ -21,6 +21,8 @@ deny = [
 [licenses]
 allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Unicode-3.0"]
 confidence-threshold = 0.9
+# libFuzzer (NCSA) is linked only into the fuzz crate, never the engine.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [sources]
 unknown-registry = "deny"
