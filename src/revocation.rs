@@ -43,12 +43,6 @@ impl Revoker {
     }
 }
 
-impl Drop for Revoker {
-    fn drop(&mut self) {
-        self.revoke(RevokeReason::Revoked);
-    }
-}
-
 impl Revocation {
     /// A revocation that never fires.
     pub fn never() -> Revocation {

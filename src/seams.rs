@@ -89,7 +89,7 @@ pub(crate) fn decode_basic(value: &[u8]) -> Option<ProxyCredential> {
         return None;
     }
     let rest = value.get(5..)?;
-    let encoded = rest.strip_prefix(b" ")?;
+    let encoded = rest.strip_prefix(b" ")?.trim_ascii_start();
     let mut buf = Zeroizing::new(vec![0u8; base64::decoded_len_estimate(encoded.len())]);
     let n = STANDARD.decode_slice(encoded, &mut buf).ok()?;
     let decoded = &buf[..n];
@@ -164,7 +164,8 @@ pub trait Resolver: Send + Sync + 'static {
 
 /// Resolves through the operating system via `tokio::net::lookup_host`.
 ///
-/// Residual (C14): the lookup runs on a blocking thread that outlives a timeout.
+/// Residual (C14): the lookup runs on a blocking thread that outlives a timeout, and the
+/// platform resolver reads host configuration (/etc/hosts, nsswitch, HOSTALIASES, RES_OPTIONS, LOCALDOMAIN).
 pub struct SystemResolver;
 
 impl Resolver for SystemResolver {
@@ -228,6 +229,7 @@ fn class_v4(a: Ipv4Addr) -> Option<&'static str> {
         [192, 0, 0, _] => "protocol",
         [198, 18 | 19, ..] => "benchmarking",
         [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _] => "documentation",
+        [192, 88, 99, _] => "reserved",
         [224..=239, ..] => "multicast",
         [240..=255, ..] => "reserved",
         _ => return None,
@@ -248,10 +250,16 @@ fn class_v6(a: Ipv6Addr) -> Option<&'static str> {
         "site-local"
     } else if s[0] & 0xff00 == 0xff00 {
         "multicast"
-    } else if s[0] == 0x2001 && s[1] == 0x0db8 {
-        "documentation"
     } else if s[0] == 0x0100 && s[1..4] == [0, 0, 0] {
         "discard"
+    } else if s[0] & 0xe000 != 0x2000 {
+        "reserved"
+    } else if s[0] == 0x2001 && s[1] == 0x0db8 {
+        "documentation"
+    } else if s[0] == 0x2001 && s[1] & 0xfe00 == 0 {
+        "protocol"
+    } else if s[0] == 0x3fff && s[1] & 0xf000 == 0 {
+        "documentation"
     } else {
         return None;
     })
@@ -281,7 +289,7 @@ pub trait Hop: Send + Sync + 'static {
     /// The `Via` value.
     fn via(&self) -> http::HeaderValue;
 
-    /// The host's own address for `Forwarded-For`; constant per engine (design 6.6).
+    /// The host's own address for `Forwarded: for=` (RFC 7239); constant per engine (design 6.6).
     fn forwarded_for(&self) -> Option<http::HeaderValue>;
 
     /// An attribution header to add for `ticket`, if any.
@@ -336,6 +344,24 @@ mod tests {
             ("::127.0.0.1", "loopback"),
             ("::a00:1", "private"),
             ("64:ff9b::a00:1", "private"),
+            ("64:ff9b:1::a00:1", "reserved"),
+            ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "protocol"),
+            ("2001:2::1", "protocol"),
+            ("2001:1ff::1", "protocol"),
+            ("::ffff:0:a00:1", "reserved"),
+            ("3fff::1", "documentation"),
+            ("3fff:fff::1", "documentation"),
+            ("5f00::1", "reserved"),
+            ("64::1", "reserved"),
+            ("1:ff9b::1", "reserved"),
+            ("100:0:0:1::1", "reserved"),
+            ("fe00::1", "reserved"),
+            ("fbff::1", "reserved"),
+            ("1fff:ffff::1", "reserved"),
+            ("febf:ffff::1", "link-local"),
+            ("feff::1", "site-local"),
+            ("ff00::1", "multicast"),
+            ("192.88.99.1", "reserved"),
             ("64:ff9b::7f00:1", "loopback"),
             ("2002:c0a8:0101::", "private"),
             ("2002:7f00:1::", "loopback"),
@@ -363,11 +389,13 @@ mod tests {
             "2002:101:101::",
             "::ffff:1.1.1.1",
             "::1.1.1.1",
-            "100:0:0:1::1",
-            "64::1",
-            "1:ff9b::1",
             "2001:db9::1",
-            "fe00::1",
+            "2000::1",
+            "2a00:1450::1",
+            "3fff:1000::1",
+            "2001:200::1",
+            "192.88.98.1",
+            "192.88.100.1",
         ] {
             assert_eq!(
                 PublicOnly.check(&Ticket::new("t"), "h", addr.parse().unwrap()),
@@ -388,6 +416,10 @@ mod tests {
         assert!(decode_basic(b"Bearer x").is_none());
         assert!(decode_basic(b"Basic !!!!").is_none());
         assert!(decode_basic(b"Basic bm9jb2xvbg==").is_none());
+        assert_eq!(
+            decode_basic(b"Basic  bWFrbmFlOnRva2Vu").unwrap().user,
+            "maknae"
+        );
         assert!(decode_basic(b"Basic").is_none());
         assert!(decode_basic(b"Basicbm9jb2xvbg==").is_none());
         let c = decode_basic(b"Basic dTpwOndk").unwrap();
@@ -428,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_resolver_resolves_and_dedups() {
+    async fn system_resolver_resolves_a_literal() {
         let ips = SystemResolver.resolve("127.0.0.1", 80).await.unwrap();
         assert_eq!(ips, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
     }

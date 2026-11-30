@@ -53,7 +53,7 @@ pub trait Acceptor: Send + 'static {
     /// The accepted stream type.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    /// Waits for the next connection.
+    /// Waits for the next connection; `Err` means the listener itself failed.
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(Self::Stream, Peer)>>;
 }
 
@@ -73,20 +73,33 @@ impl TcpAcceptor {
     }
 }
 
+async fn accept_with(
+    listener: &TcpListener,
+    mut setup: impl FnMut(&TcpStream) -> io::Result<SocketAddr>,
+) -> io::Result<(TcpStream, Peer)> {
+    loop {
+        let (stream, remote) = listener.accept().await?;
+        if let Ok(local) = setup(&stream) {
+            return Ok((stream, Peer::new(PeerAddr::Tcp { local, remote })));
+        }
+    }
+}
+
+fn configure(stream: &TcpStream, keepalive: Option<Duration>) -> io::Result<SocketAddr> {
+    stream.set_nodelay(true)?;
+    if let Some(idle) = keepalive {
+        let ka = TcpKeepalive::new().with_time(idle).with_interval(idle);
+        SockRef::from(stream).set_tcp_keepalive(&ka)?;
+    }
+    stream.local_addr()
+}
+
 impl Acceptor for TcpAcceptor {
     type Stream = TcpStream;
 
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(TcpStream, Peer)>> {
-        Box::pin(async move {
-            let (stream, remote) = self.listener.accept().await?;
-            stream.set_nodelay(true)?;
-            if let Some(idle) = self.keepalive {
-                let ka = TcpKeepalive::new().with_time(idle).with_interval(idle);
-                SockRef::from(&stream).set_tcp_keepalive(&ka)?;
-            }
-            let local = stream.local_addr()?;
-            Ok((stream, Peer::new(PeerAddr::Tcp { local, remote })))
-        })
+        let keepalive = self.keepalive;
+        Box::pin(async move { accept_with(&self.listener, |s| configure(s, keepalive)).await })
     }
 }
 
@@ -121,5 +134,39 @@ mod tests {
         let _client = TcpStream::connect(bound).await.unwrap();
         let (stream, _) = acceptor.accept().await.unwrap();
         assert!(!SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_drops_the_stream_and_accepts_the_next() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let first = TcpStream::connect(bound).await.unwrap();
+        let second = TcpStream::connect(bound).await.unwrap();
+        let mut calls = 0;
+        let (_stream, peer) = accept_with(&listener, |s| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            } else {
+                s.local_addr()
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_ne!(
+            peer.addr(),
+            &PeerAddr::Tcp {
+                local: bound,
+                remote: first.local_addr().unwrap()
+            }
+        );
+        assert_eq!(
+            peer.addr(),
+            &PeerAddr::Tcp {
+                local: bound,
+                remote: second.local_addr().unwrap()
+            }
+        );
     }
 }
