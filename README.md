@@ -2,6 +2,34 @@
 
 An HTTP/1.1 forward-proxy engine. It parses and bounds proxy requests (`CONNECT` tunnels and absolute-form forward requests), and delegates every decision to injected seams: policy, name resolution, address screening, audit, credentials and upstream hops. The engine holds no configuration of its own, reads no files or environment, and performs no cryptography.
 
+## Usage
+
+A consumer implements `Policy` (and supplies the other seams) and serves an acceptor. The complete, compiled version is [`examples/allow_all.rs`](examples/allow_all.rs); `cargo run --example allow_all -- 127.0.0.1:3128` starts it.
+
+```rust,ignore
+struct AllowAll;
+
+impl Policy for AllowAll {
+    fn decide<'a>(&'a self, _req: &'a ProxyRequest) -> BoxFuture<'a, Decision> {
+        Box::pin(async {
+            Decision::Admit(Admission {
+                ticket: Ticket::new("example"),
+                capacity_key: CapacityKey::new("example"),
+                revocation: Revocation::never(),
+                route: Route::Direct,
+            })
+        })
+    }
+}
+
+let engine = Engine::new(config, seams); // seams.policy = Arc::new(AllowAll), ...
+engine.serve(TcpAcceptor::new(listener, None)).await?;
+```
+
+`Bounds` has no defaults: every timeout and size is the consumer's decision, and `EngineConfig::new` refuses a zero by field name.
+
+Interop results are in [docs/interop.md](docs/interop.md); measurements are in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## Roadmap
 
 - Now: forward proxy, with optional chaining through upstream proxies.
@@ -11,6 +39,20 @@ An HTTP/1.1 forward-proxy engine. It parses and bounds proxy requests (`CONNECT`
 
 - Maknae
 - Microkosmos
+
+## Limits and residuals
+
+- Domain fronting: the engine decides on the `CONNECT` target and never claims the TLS destination matches it.
+- Chained routes weaken screening: the upstream proxy resolves the name, so the address screen and the rebinding guarantee do not apply.
+- Plain HTTP is visible to the proxy: a forwarded request's URL, headers and body pass through in the clear, and a `Policy` sees the full URI.
+- No zero-copy: tunnels are copied through a fixed buffer.
+- HTTP/1.1 only.
+- The upstream-proxy leg is plain TCP; an `https://` or Negotiate upstream cannot be chained yet.
+- hyper's head buffer holds a `Proxy-Authorization` value before the engine copies it into a zeroizing `Credential`.
+- The stall clock resets on any byte moved in a direction.
+- `SystemResolver` reads the host's resolver configuration (`/etc/hosts`, nsswitch, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`); a consumer that cannot accept that supplies its own `Resolver`.
+- The loop guard covers the listener's port on the accepted local address, loopback addresses and the unspecified address; the host's other interface addresses are not covered.
+- One stalled address can use the whole connect stage: `connect` bounds the stage, not each attempt.
 
 ## License
 
