@@ -67,6 +67,7 @@ struct Leg {
     pos: usize,
     len: usize,
     eof: bool,
+    unflushed: bool,
     finished: bool,
     bytes: u64,
 }
@@ -81,6 +82,7 @@ impl Leg {
             pos: 0,
             len: 0,
             eof: false,
+            unflushed: false,
             finished: false,
             bytes: 0,
         }
@@ -106,7 +108,27 @@ impl Leg {
         }
     }
 
-    /// One read, one write and one shutdown attempt; `Ok(true)` if any made progress.
+    fn poll_flush<W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        deadlines: &mut Deadlines,
+        writer: Pin<&mut W>,
+    ) -> Result<bool, CloseReason>
+    where
+        W: AsyncWrite + ?Sized,
+    {
+        match writer.poll_flush(cx) {
+            Poll::Ready(res) => {
+                res.map_err(|e| self.from.other().failed(e.kind()))?;
+                self.unflushed = false;
+                deadlines.drained(self.dir);
+                Ok(true)
+            }
+            Poll::Pending => Ok(false),
+        }
+    }
+
+    /// One read, write, flush and shutdown attempt each; `Ok(true)` if any made progress.
     fn poll_once<R, W>(
         &mut self,
         cx: &mut Context<'_>,
@@ -125,15 +147,21 @@ impl Leg {
         let mut moved = false;
         if self.held().is_empty() && !self.eof {
             let mut rb = ReadBuf::new(&mut self.buf);
-            if let Poll::Ready(res) = reader.poll_read(cx, &mut rb) {
-                res.map_err(|e| self.from.failed(e.kind()))?;
-                let n = rb.filled().len();
-                self.eof = n == 0;
-                self.len = n;
-                if n > 0 {
-                    deadlines.waiting(self.dir, now);
+            match reader.poll_read(cx, &mut rb) {
+                Poll::Ready(res) => {
+                    res.map_err(|e| self.from.failed(e.kind()))?;
+                    let n = rb.filled().len();
+                    self.eof = n == 0;
+                    self.len = n;
+                    if n > 0 {
+                        deadlines.waiting(self.dir, now);
+                    }
+                    moved = true;
                 }
-                moved = true;
+                Poll::Pending if self.unflushed => {
+                    moved |= self.poll_flush(cx, deadlines, writer.as_mut())?;
+                }
+                Poll::Pending => {}
             }
         }
         if !self.held().is_empty() {
@@ -146,17 +174,20 @@ impl Leg {
                 self.consume(n);
                 self.bytes += n as u64;
                 deadlines.wrote(self.dir, now);
-                if self.held().is_empty() {
-                    deadlines.drained(self.dir);
-                }
+                self.unflushed = self.held().is_empty();
                 moved = true;
             }
         }
         if self.held().is_empty() && self.eof {
-            if let Poll::Ready(res) = writer.poll_shutdown(cx) {
-                res.map_err(|e| self.from.other().failed(e.kind()))?;
-                self.finished = true;
-                moved = true;
+            if self.unflushed {
+                moved |= self.poll_flush(cx, deadlines, writer.as_mut())?;
+            }
+            if !self.unflushed {
+                if let Poll::Ready(res) = writer.poll_shutdown(cx) {
+                    res.map_err(|e| self.from.other().failed(e.kind()))?;
+                    self.finished = true;
+                    moved = true;
+                }
             }
         }
         Ok(moved)
@@ -280,7 +311,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll};
 
-    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream, ReadBuf};
     use tokio::task::JoinHandle;
     use tokio::time::{advance, Instant};
 
@@ -352,6 +383,12 @@ mod tests {
         }
     }
 
+    async fn bounded<F: std::future::Future>(body: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .expect("the test did not finish in real time")
+    }
+
     fn within(elapsed: Duration, expected: Duration) {
         assert!(
             elapsed >= expected && elapsed < expected + Duration::from_secs(1),
@@ -361,91 +398,103 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_flow_both_ways_and_are_counted() {
-        let Pipes {
-            mut client,
-            mut origin,
-            running,
-        } = pipes(64 * 1024, b"", bounds(4096));
-        client.write_all(b"hello").await.unwrap();
-        let mut got = [0u8; 5];
-        origin.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"hello");
-        origin.write_all(b"world!!").await.unwrap();
-        let mut got = [0u8; 7];
-        client.read_exact(&mut got).await.unwrap();
-        assert_eq!(&got, b"world!!");
-        client.shutdown().await.unwrap();
-        let mut rest = Vec::new();
-        origin.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty());
-        origin.shutdown().await.unwrap();
-        client.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty());
-        let out = running.copy.await.unwrap();
-        assert_eq!(out.reason, CloseReason::Done);
-        assert_eq!((out.bytes_up, out.bytes_down), (5, 7));
+        bounded(async {
+            let Pipes {
+                mut client,
+                mut origin,
+                running,
+            } = pipes(64 * 1024, b"", bounds(4096));
+            client.write_all(b"hello").await.unwrap();
+            let mut got = [0u8; 5];
+            origin.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hello");
+            origin.write_all(b"world!!").await.unwrap();
+            let mut got = [0u8; 7];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"world!!");
+            client.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            origin.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            origin.shutdown().await.unwrap();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+            let out = running.copy.await.unwrap();
+            assert_eq!(out.reason, CloseReason::Done);
+            assert_eq!((out.bytes_up, out.bytes_down), (5, 7));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn prefix_is_sent_first_and_counted() {
-        let Pipes {
-            mut client,
-            mut origin,
-            running,
-        } = pipes(64 * 1024, b"PRE", bounds(4096));
-        client.write_all(b"abc").await.unwrap();
-        client.shutdown().await.unwrap();
-        let mut got = Vec::new();
-        origin.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, b"PREabc");
-        origin.shutdown().await.unwrap();
-        let out = running.copy.await.unwrap();
-        assert_eq!(out.reason, CloseReason::Done);
-        assert_eq!((out.bytes_up, out.bytes_down), (6, 0));
+        bounded(async {
+            let Pipes {
+                mut client,
+                mut origin,
+                running,
+            } = pipes(64 * 1024, b"PRE", bounds(4096));
+            client.write_all(b"abc").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            origin.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"PREabc");
+            origin.shutdown().await.unwrap();
+            let out = running.copy.await.unwrap();
+            assert_eq!(out.reason, CloseReason::Done);
+            assert_eq!((out.bytes_up, out.bytes_down), (6, 0));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn a_prefix_larger_than_the_buffer_is_sent_whole() {
-        const BIG: &[u8] = &[7u8; 10_000];
-        let Pipes {
-            mut client,
-            mut origin,
-            running,
-        } = pipes(1024, BIG, bounds(512));
-        client.shutdown().await.unwrap();
-        let mut got = Vec::new();
-        origin.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, BIG);
-        origin.shutdown().await.unwrap();
-        let out = running.copy.await.unwrap();
-        assert_eq!((out.reason, out.bytes_up), (CloseReason::Done, 10_000));
+        bounded(async {
+            const BIG: &[u8] = &[7u8; 10_000];
+            let Pipes {
+                mut client,
+                mut origin,
+                running,
+            } = pipes(1024, BIG, bounds(512));
+            client.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            origin.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, BIG);
+            origin.shutdown().await.unwrap();
+            let out = running.copy.await.unwrap();
+            assert_eq!((out.reason, out.bytes_up), (CloseReason::Done, 10_000));
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn half_close_keeps_the_other_direction_open() {
-        const MIB: usize = 1024 * 1024;
-        let Pipes {
-            mut client,
-            mut origin,
-            running,
-        } = pipes(8 * 1024, b"", bounds(4096));
-        client.shutdown().await.unwrap();
-        let mut eof = [0u8; 1];
-        assert_eq!(origin.read(&mut eof).await.unwrap(), 0);
-        let sender = tokio::spawn(async move {
-            let block = vec![0xa5u8; MIB];
-            origin.write_all(&block).await.unwrap();
-            origin.shutdown().await.unwrap();
-            origin
-        });
-        let mut got = Vec::new();
-        client.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got.len(), MIB);
-        assert!(got.iter().all(|b| *b == 0xa5));
-        let _origin = sender.await.unwrap();
-        let out = running.copy.await.unwrap();
-        assert_eq!(out.reason, CloseReason::Done);
-        assert_eq!((out.bytes_up, out.bytes_down), (0, MIB as u64));
+        bounded(async {
+            const MIB: usize = 1024 * 1024;
+            let Pipes {
+                mut client,
+                mut origin,
+                running,
+            } = pipes(8 * 1024, b"", bounds(4096));
+            client.shutdown().await.unwrap();
+            let mut eof = [0u8; 1];
+            assert_eq!(origin.read(&mut eof).await.unwrap(), 0);
+            let sender = tokio::spawn(async move {
+                let block = vec![0xa5u8; MIB];
+                origin.write_all(&block).await.unwrap();
+                origin.shutdown().await.unwrap();
+                origin
+            });
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got.len(), MIB);
+            assert!(got.iter().all(|b| *b == 0xa5));
+            let _origin = sender.await.unwrap();
+            let out = running.copy.await.unwrap();
+            assert_eq!(out.reason, CloseReason::Done);
+            assert_eq!((out.bytes_up, out.bytes_down), (0, MIB as u64));
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -685,40 +734,43 @@ mod tests {
 
     #[tokio::test]
     async fn buffers_never_grow() {
-        const BUFFER: usize = 1024;
-        const TOTAL: usize = 64 * BUFFER;
-        let largest = Arc::new(AtomicUsize::new(0));
-        let (mut client, client_end) = duplex(8 * BUFFER);
-        let (upstream_end, mut origin) = duplex(8 * BUFFER);
-        let running = start(
-            Recording {
-                inner: client_end,
-                largest: largest.clone(),
-            },
-            Recording {
-                inner: upstream_end,
-                largest: largest.clone(),
-            },
-            b"",
-            bounds(BUFFER),
-        );
-        let up = tokio::spawn(async move {
-            client.write_all(&[3u8; TOTAL]).await.unwrap();
-            client.shutdown().await.unwrap();
-            let mut back = Vec::new();
-            client.read_to_end(&mut back).await.unwrap();
-            back.len()
-        });
-        let mut got = Vec::new();
-        origin.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got.len(), TOTAL);
-        origin.write_all(&[4u8; TOTAL]).await.unwrap();
-        origin.shutdown().await.unwrap();
-        assert_eq!(up.await.unwrap(), TOTAL);
-        let out = running.copy.await.unwrap();
-        assert_eq!(out.reason, CloseReason::Done);
-        assert_eq!((out.bytes_up, out.bytes_down), (TOTAL as u64, TOTAL as u64));
-        assert_eq!(largest.load(Ordering::Relaxed), BUFFER);
+        bounded(async {
+            const BUFFER: usize = 1024;
+            const TOTAL: usize = 64 * BUFFER;
+            let largest = Arc::new(AtomicUsize::new(0));
+            let (mut client, client_end) = duplex(8 * BUFFER);
+            let (upstream_end, mut origin) = duplex(8 * BUFFER);
+            let running = start(
+                Recording {
+                    inner: client_end,
+                    largest: largest.clone(),
+                },
+                Recording {
+                    inner: upstream_end,
+                    largest: largest.clone(),
+                },
+                b"",
+                bounds(BUFFER),
+            );
+            let up = tokio::spawn(async move {
+                client.write_all(&[3u8; TOTAL]).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut back = Vec::new();
+                client.read_to_end(&mut back).await.unwrap();
+                back.len()
+            });
+            let mut got = Vec::new();
+            origin.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got.len(), TOTAL);
+            origin.write_all(&[4u8; TOTAL]).await.unwrap();
+            origin.shutdown().await.unwrap();
+            assert_eq!(up.await.unwrap(), TOTAL);
+            let out = running.copy.await.unwrap();
+            assert_eq!(out.reason, CloseReason::Done);
+            assert_eq!((out.bytes_up, out.bytes_down), (TOTAL as u64, TOTAL as u64));
+            assert_eq!(largest.load(Ordering::Relaxed), BUFFER);
+        })
+        .await;
     }
 
     #[derive(Clone, Copy, Default)]
@@ -726,6 +778,7 @@ mod tests {
         read: Option<ErrorKind>,
         write: Option<ErrorKind>,
         shutdown: Option<ErrorKind>,
+        flush: Option<ErrorKind>,
         zero_write: bool,
     }
 
@@ -762,7 +815,10 @@ mod tests {
             }
         }
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_flush(cx)
+            match self.faults.flush {
+                Some(kind) => Poll::Ready(Err(kind.into())),
+                None => Pin::new(&mut self.inner).poll_flush(cx),
+            }
         }
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             match self.faults.shutdown {
@@ -830,6 +886,10 @@ mod tests {
                         shutdown: Some(kind),
                         ..Faults::default()
                     },
+                    Faults {
+                        flush: Some(kind),
+                        ..Faults::default()
+                    },
                 ] {
                     assert_eq!(fail(side, faults).await.reason, expected);
                 }
@@ -846,6 +906,14 @@ mod tests {
             );
             let faults = Faults {
                 write: Some(ErrorKind::TimedOut),
+                ..Faults::default()
+            };
+            assert_eq!(
+                fail(side, faults).await.reason,
+                CloseReason::Io(ErrorKind::TimedOut)
+            );
+            let faults = Faults {
+                flush: Some(ErrorKind::TimedOut),
                 ..Faults::default()
             };
             assert_eq!(
@@ -883,5 +951,79 @@ mod tests {
         assert_eq!(out.reason, CloseReason::UpstreamClosed);
         assert_eq!((out.bytes_up, out.bytes_down), (5, 0));
         drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_writes_are_flushed() {
+        let (mut client, client_end) = duplex(1024);
+        let (upstream_end, mut origin) = duplex(1024);
+        let running = start(
+            client_end,
+            BufWriter::with_capacity(64 * 1024, upstream_end),
+            b"",
+            bounds(512),
+        );
+        client.write_all(b"hello").await.unwrap();
+        let mut got = [0u8; 5];
+        origin.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        origin.write_all(b"back").await.unwrap();
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"back");
+        client.shutdown().await.unwrap();
+        origin.shutdown().await.unwrap();
+        let out = running.copy.await.unwrap();
+        assert_eq!(out.reason, CloseReason::Done);
+        assert_eq!((out.bytes_up, out.bytes_down), (5, 4));
+    }
+
+    struct Unflushable {
+        inner: DuplexStream,
+    }
+
+    impl AsyncRead for Unflushable {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Unflushable {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unflushed_direction_stalls() {
+        let t0 = Instant::now();
+        let (mut client, client_end) = duplex(1024);
+        let (upstream_end, _origin) = duplex(1024);
+        let running = start(
+            client_end,
+            Unflushable {
+                inner: upstream_end,
+            },
+            b"",
+            bounds(512),
+        );
+        client.write_all(b"x").await.unwrap();
+        let out = running.copy.await.unwrap();
+        assert_eq!(out.reason, CloseReason::Stall(Direction::Up));
+        within(t0.elapsed(), STALL);
     }
 }
