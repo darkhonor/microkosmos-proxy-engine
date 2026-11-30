@@ -514,6 +514,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_finished_direction_does_not_stall() {
+        let Pipes {
+            mut client,
+            mut origin,
+            running,
+        } = pipes(1024, b"", bounds(512));
+        client.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(origin.read(&mut eof).await.unwrap(), 0);
+        let t1 = Instant::now();
+        let out = running.copy.await.unwrap();
+        assert_eq!(out.reason, CloseReason::Idle);
+        within(t1.elapsed(), IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_write_that_progresses_restarts_the_stall_clock() {
         let t0 = Instant::now();
         let Pipes {
