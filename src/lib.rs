@@ -9,6 +9,8 @@ mod event;
 mod peer;
 mod revocation;
 mod seams;
+#[allow(dead_code)]
+mod tunnel;
 
 pub use config::{Bounds, ConfigError, EngineConfig, UpstreamProxy};
 pub use credential::Credential;
