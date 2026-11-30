@@ -89,8 +89,7 @@ fn parse_port(raw: &str) -> Option<u16> {
 pub(crate) fn canonical_host(raw: &str) -> Option<String> {
     if let Some(rest) = raw.strip_prefix('[') {
         let inner = rest.strip_suffix(']')?;
-        inner.parse::<Ipv6Addr>().ok()?;
-        return Some(inner.to_ascii_lowercase());
+        return Some(inner.parse::<Ipv6Addr>().ok()?.to_string());
     }
     let name = raw.strip_suffix('.').unwrap_or(raw);
     if name.len() > 253 {
@@ -216,6 +215,21 @@ mod tests {
             Some("example.com")
         );
         assert_eq!(canonical_host("example.com.."), None);
+        for (spellings, canonical) in [
+            (&["[::1]", "[0:0:0:0:0:0:0:1]", "[0::1]"][..], "::1"),
+            (
+                &["[::ffff:127.0.0.1]", "[::ffff:7f00:1]"][..],
+                "::ffff:127.0.0.1",
+            ),
+            (
+                &["[2001:0db8::0001]", "[2001:DB8:0:0::1]"][..],
+                "2001:db8::1",
+            ),
+        ] {
+            for raw in spellings {
+                assert_eq!(canonical_host(raw).as_deref(), Some(canonical), "{raw}");
+            }
+        }
         assert_eq!(
             canonical_host("A-b_c.Example9.com").as_deref(),
             Some("a-b_c.example9.com")

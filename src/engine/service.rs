@@ -118,6 +118,7 @@ fn head_refusal(e: &hyper::Error, headed: bool) -> Option<(Option<StatusCode>, &
     }
 }
 
+// hyper 1.x `Parse::Internal` Display text; if it changes, the match fails and the error is recorded as Some(400).
 const HYPER_INTERNAL: &str = "internal error inside Hyper";
 
 /// Whether hyper wrote a `400` for this parse error; it writes none for an HTTP/2 preface or an internal error.
