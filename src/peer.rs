@@ -1,5 +1,6 @@
 //! Accepted connections and where they came from.
 
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -53,14 +54,20 @@ pub trait Acceptor: Send + 'static {
     /// The accepted stream type.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    /// Waits for the next connection; `Err` means the listener itself failed.
+    /// Waits for the next connection; `Err` means the listener failed, unless it is transient or a
+    /// [`TcpAcceptor`] setup failure, which `serve` reports as `AcceptFailed` and survives.
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(Self::Stream, Peer)>>;
 }
 
 /// An [`Acceptor`] over a bound TCP listener.
+///
+/// A connection whose `TCP_NODELAY` or keepalive cannot be set is kept, and the failure is reported as
+/// [`EventKind::AcceptFailed`](crate::EventKind::AcceptFailed); one whose local address cannot be read is
+/// dropped and reported the same way.
 pub struct TcpAcceptor {
     listener: TcpListener,
     keepalive: Option<Duration>,
+    kept: Option<(TcpStream, Peer)>,
 }
 
 impl TcpAcceptor {
@@ -69,29 +76,67 @@ impl TcpAcceptor {
         TcpAcceptor {
             listener,
             keepalive,
+            kept: None,
         }
     }
 }
 
-async fn accept_with(
+/// Marks an accept error as one connection's setup failure, not the listener's.
+#[derive(Debug)]
+struct SetupFailed;
+
+impl fmt::Display for SetupFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("accepted connection setup failed")
+    }
+}
+
+impl std::error::Error for SetupFailed {}
+
+fn setup_failed(e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), SetupFailed)
+}
+
+/// Whether `e` reports one connection's setup failure rather than the listener's.
+pub(crate) fn is_setup_failure(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<SetupFailed>())
+}
+
+/// A connection's local address, and the best-effort option that could not be set.
+type Setup = io::Result<(SocketAddr, Option<io::Error>)>;
+
+/// Accepts one connection; a setup failure is returned as an error, and a kept connection is returned by the next call.
+pub(crate) async fn accept_with(
     listener: &TcpListener,
-    mut setup: impl FnMut(&TcpStream) -> io::Result<SocketAddr>,
+    kept: &mut Option<(TcpStream, Peer)>,
+    setup: impl FnOnce(&TcpStream) -> Setup,
 ) -> io::Result<(TcpStream, Peer)> {
-    loop {
-        let (stream, remote) = listener.accept().await?;
-        if let Ok(local) = setup(&stream) {
-            return Ok((stream, Peer::new(PeerAddr::Tcp { local, remote })));
+    if let Some(accepted) = kept.take() {
+        return Ok(accepted);
+    }
+    let (stream, remote) = listener.accept().await?;
+    let (local, failed) = setup(&stream).map_err(|e| setup_failed(&e))?;
+    let accepted = (stream, Peer::new(PeerAddr::Tcp { local, remote }));
+    match failed {
+        None => Ok(accepted),
+        Some(e) => {
+            *kept = Some(accepted);
+            Err(setup_failed(&e))
         }
     }
 }
 
-fn configure(stream: &TcpStream, keepalive: Option<Duration>) -> io::Result<SocketAddr> {
-    stream.set_nodelay(true)?;
-    if let Some(idle) = keepalive {
+fn configure(stream: &TcpStream, keepalive: Option<Duration>) -> Setup {
+    let local = stream.local_addr()?;
+    let keep = |idle: Duration| {
         let ka = TcpKeepalive::new().with_time(idle).with_interval(idle);
-        SockRef::from(stream).set_tcp_keepalive(&ka)?;
-    }
-    stream.local_addr()
+        SockRef::from(stream).set_tcp_keepalive(&ka)
+    };
+    let failed = stream
+        .set_nodelay(true)
+        .and_then(|()| keepalive.map_or(Ok(()), keep))
+        .err();
+    Ok((local, failed))
 }
 
 impl Acceptor for TcpAcceptor {
@@ -99,12 +144,16 @@ impl Acceptor for TcpAcceptor {
 
     fn accept(&mut self) -> BoxFuture<'_, io::Result<(TcpStream, Peer)>> {
         let keepalive = self.keepalive;
-        Box::pin(async move { accept_with(&self.listener, |s| configure(s, keepalive)).await })
+        Box::pin(async move {
+            accept_with(&self.listener, &mut self.kept, |s| configure(s, keepalive)).await
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
 
     #[tokio::test]
@@ -137,30 +186,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_setup_drops_the_stream_and_accepts_the_next() {
+    async fn a_failed_local_address_drops_the_stream_and_is_reported() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
-        let first = TcpStream::connect(bound).await.unwrap();
+        let mut first = TcpStream::connect(bound).await.unwrap();
         let second = TcpStream::connect(bound).await.unwrap();
-        let mut calls = 0;
-        let (_stream, peer) = accept_with(&listener, |s| {
-            calls += 1;
-            if calls == 1 {
-                Err(io::Error::from(io::ErrorKind::InvalidInput))
-            } else {
-                s.local_addr()
-            }
+        let mut kept = None;
+        let err = accept_with(&listener, &mut kept, |_| {
+            Err(io::Error::from(io::ErrorKind::NotConnected))
         })
         .await
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert_ne!(
-            peer.addr(),
-            &PeerAddr::Tcp {
-                local: bound,
-                remote: first.local_addr().unwrap()
-            }
-        );
+        .unwrap_err();
+        assert!(is_setup_failure(&err));
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(kept.is_none());
+        let mut b = [0u8; 1];
+        assert_eq!(first.read(&mut b).await.unwrap(), 0);
+        let (_stream, peer) = accept_with(&listener, &mut kept, |s| Ok((s.local_addr()?, None)))
+            .await
+            .unwrap();
         assert_eq!(
             peer.addr(),
             &PeerAddr::Tcp {
@@ -168,5 +212,42 @@ mod tests {
                 remote: second.local_addr().unwrap()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_option_keeps_the_stream_for_the_next_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let client = TcpStream::connect(bound).await.unwrap();
+        let mut kept = None;
+        let err = accept_with(&listener, &mut kept, |s| {
+            Ok((
+                s.local_addr()?,
+                Some(io::Error::from(io::ErrorKind::InvalidInput)),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(is_setup_failure(&err));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let (_stream, peer) = accept_with(&listener, &mut kept, |_| unreachable!())
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.addr(),
+            &PeerAddr::Tcp {
+                local: bound,
+                remote: client.local_addr().unwrap()
+            }
+        );
+        assert!(kept.is_none());
+    }
+
+    #[test]
+    fn listener_errors_are_not_setup_failures() {
+        assert!(!is_setup_failure(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        assert!(!is_setup_failure(&io::Error::other("x")));
     }
 }

@@ -25,7 +25,7 @@ use tokio::time::{sleep, sleep_until, Instant};
 use crate::config::EngineConfig;
 use crate::discipline::{Capacity, Drain, DrainSignal};
 use crate::event::{CloseReason, Direction, Event, EventKind, Stage};
-use crate::peer::{Acceptor, Peer};
+use crate::peer::{is_setup_failure, Acceptor, Peer};
 use crate::seams::{Audit, Hop, Policy, Resolver, Screen, Ticket};
 
 #[cfg(feature = "fuzzing")]
@@ -297,14 +297,9 @@ impl Engine {
                     ));
                     hand_off(&tx, conn, ctx)?;
                 }
+                Err(e) if is_setup_failure(&e) => self.accept_failed(&e),
                 Err(e) if is_transient(&e) => {
-                    inner.seams.audit.record(Event {
-                        at: SystemTime::now(),
-                        ticket: None,
-                        peer: None,
-                        target: None,
-                        kind: EventKind::AcceptFailed { kind: e.kind() },
-                    });
+                    self.accept_failed(&e);
                     tokio::select! {
                         biased;
                         _ = drain.started() => break,
@@ -319,6 +314,16 @@ impl Engine {
         drop(tx);
         let _ = supervisor.await;
         Ok(())
+    }
+
+    fn accept_failed(&self, e: &io::Error) {
+        self.inner.seams.audit.record(Event {
+            at: SystemTime::now(),
+            ticket: None,
+            peer: None,
+            target: None,
+            kind: EventKind::AcceptFailed { kind: e.kind() },
+        });
     }
 }
 
@@ -418,6 +423,65 @@ mod tests {
         drop(rx);
         let err = hand_off(&tx, Box::pin(async {}), ctx).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    struct NoKeepalive {
+        listener: tokio::net::TcpListener,
+        kept: Option<(tokio::net::TcpStream, Peer)>,
+    }
+
+    impl Acceptor for NoKeepalive {
+        type Stream = tokio::net::TcpStream;
+
+        fn accept(&mut self) -> crate::BoxFuture<'_, io::Result<(Self::Stream, Peer)>> {
+            Box::pin(async move {
+                crate::peer::accept_with(&self.listener, &mut self.kept, |s| {
+                    Ok((
+                        s.local_addr()?,
+                        Some(io::Error::from_raw_os_error(libc::EINVAL)),
+                    ))
+                })
+                .await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_keepalive_failed_is_served_and_reported() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let audit = Arc::new(testing::Recording::default());
+        let engine = Engine::new(testing::config(), testing::seams(audit.clone(), 10));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = engine.clone();
+        let serve = tokio::spawn(async move {
+            serving
+                .serve(NoKeepalive {
+                    listener,
+                    kept: None,
+                })
+                .await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"TRACE http://x.test/ HTTP/1.1\r\nHost: x.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut head))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 4"), "{head:?}");
+        let failed = io::Error::from_raw_os_error(libc::EINVAL).kind();
+        assert_eq!(audit.kinds()[0], EventKind::AcceptFailed { kind: failed });
+        engine.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), serve)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
