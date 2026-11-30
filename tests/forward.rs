@@ -1376,7 +1376,7 @@ async fn a_closing_connection_shuts_its_client_stream_down() {
 }
 
 #[tokio::test]
-async fn an_undelivered_connect_200_leaves_no_open_relay_unclosed() {
+async fn an_undelivered_connect_200_records_opened_then_closed() {
     let o = origin(move |mut s| async move {
         let mut b = [0u8; 64];
         while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
@@ -1392,16 +1392,39 @@ async fn an_undelivered_connect_200_leaves_no_open_relay_unclosed() {
         .unwrap();
     wait_until("decided", || h.policy.seen().len() == 1).await;
     wait_until("connection ended", || h.capacity.peers() == 0).await;
-    let kinds = h.audit.kinds();
-    let opened = kinds
-        .iter()
-        .filter(|k| matches!(k, EventKind::Opened { .. }))
-        .count();
-    let closed = kinds
-        .iter()
-        .filter(|k| matches!(k, EventKind::Closed { .. }))
-        .count();
-    assert!(opened <= 1 && opened == closed, "{kinds:#?}");
+    let events = h.audit.events();
+    let target = Some(("origin.test".to_string(), o.port()));
+    let [opened, closed] = &events[..] else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(
+        opened.kind,
+        EventKind::Opened {
+            kind: RequestKind::Tunnel,
+            route: RouteKind::Direct
+        }
+    );
+    let EventKind::Closed {
+        bytes_up,
+        bytes_down,
+        reason,
+        ..
+    } = closed.kind
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!((bytes_up, bytes_down), (0, 0));
+    assert!(
+        matches!(
+            reason,
+            CloseReason::Stall(Direction::Down) | CloseReason::PeerClosed
+        ),
+        "{reason:?}"
+    );
+    for e in [opened, closed] {
+        assert_eq!(e.ticket, Some(Ticket::new("t1")));
+        assert_eq!(e.target, target);
+    }
     assert_eq!(h.capacity.admitted(), 0);
 }
 

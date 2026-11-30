@@ -50,7 +50,6 @@ struct Pending {
     upstream: TcpStream,
     prefix_down: Bytes,
     revocation: Revocation,
-    route: RouteKind,
     _slot: Slot,
 }
 
@@ -390,12 +389,7 @@ fn challenge_value(realm: &str) -> Option<HeaderValue> {
 
 async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     let resp = answer(req, state).await;
-    let pending = state
-        .tunnel
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some();
-    if !pending && !state.ctx.progress.is_open() {
+    if !state.ctx.progress.is_open() {
         state.ctx.progress.forget();
     }
     resp
@@ -571,12 +565,16 @@ async fn admitted(
             }
         }
     };
+    ctx.progress.open();
+    ctx.record(EventKind::Opened {
+        kind: RequestKind::Tunnel,
+        route,
+    });
     *state.tunnel.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
         upgrade,
         upstream,
         prefix_down,
         revocation,
-        route,
         _slot: slot,
     });
     let mut resp = response(StatusCode::OK, Bytes::new());
@@ -594,7 +592,6 @@ where
         upstream,
         prefix_down,
         revocation,
-        route,
         _slot,
     } = pending;
     let Ok(upgraded) = upgrade.await else {
@@ -603,11 +600,6 @@ where
     let Ok(parts) = upgraded.downcast::<TokioIo<Wire<S>>>() else {
         return;
     };
-    ctx.progress.open();
-    ctx.record(EventKind::Opened {
-        kind: RequestKind::Tunnel,
-        route,
-    });
     let b = ctx.config.bounds();
     let bounds = CopyBounds {
         idle: b.idle,
