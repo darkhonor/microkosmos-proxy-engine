@@ -102,12 +102,19 @@ impl ConnProgress {
         self.labels().ticket = Some(ticket);
     }
 
-    /// A request head arrived: the labels of an earlier request on the connection no longer apply.
     pub(crate) fn headed(&self) {
         self.headed.store(true, Ordering::SeqCst);
+    }
+
+    /// A request ended without opening a relay: its labels must not reach a later head's events.
+    pub(crate) fn forget(&self) {
         let mut l = self.labels();
         l.ticket = None;
         l.target = None;
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
     }
 
     pub(crate) fn has_headed(&self) -> bool {
@@ -429,11 +436,16 @@ mod tests {
         p.reached(Stage::Policy);
         assert_eq!(p.stage(), Stage::Policy);
         assert!(!p.has_headed());
-        p.set_target("h", 1);
-        p.set_ticket(Ticket::new("t"));
         p.headed();
         assert!(p.has_headed());
+        p.set_target("h", 1);
+        p.set_ticket(Ticket::new("t"));
+        p.forget();
         let l = p.labels();
         assert_eq!((l.target.clone(), l.ticket.clone()), (None, None));
+        drop(l);
+        assert!(!p.is_open());
+        p.open();
+        assert!(p.is_open());
     }
 }

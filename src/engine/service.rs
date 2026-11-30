@@ -19,7 +19,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use super::connect;
 use super::target::{classify, Classified};
@@ -109,12 +109,24 @@ fn head_refusal(e: &hyper::Error, headed: bool) -> Option<(Option<StatusCode>, &
     if e.is_parse_too_large() {
         Some((None, "head too large"))
     } else if e.is_parse() {
-        Some((Some(StatusCode::BAD_REQUEST), "unparsable head"))
+        let status = hyper_answered(e).then_some(StatusCode::BAD_REQUEST);
+        Some((status, "unparsable head"))
     } else if e.is_timeout() && !headed {
         Some((None, "head timed out"))
     } else {
         None
     }
+}
+
+const HYPER_INTERNAL: &str = "internal error inside Hyper";
+
+/// Whether hyper wrote a `400` for this parse error; it writes none for an HTTP/2 preface or an internal error.
+fn hyper_answered(e: &hyper::Error) -> bool {
+    !e.is_parse_version_h2() && !names_internal(&e.to_string())
+}
+
+fn names_internal(description: &str) -> bool {
+    description.starts_with(HYPER_INTERNAL)
 }
 
 struct LingerGuard(Arc<AtomicUsize>);
@@ -144,7 +156,9 @@ where
         reason: "peer over capacity".into(),
     });
     let b = ctx.config.bounds();
-    let sent = timeout(b.linger, async {
+    let now = Instant::now();
+    let deadline = now.checked_add(b.linger).unwrap_or(now);
+    let sent = timeout_at(deadline, async {
         stream.write_all(PEER_REFUSAL).await?;
         stream.shutdown().await
     })
@@ -155,7 +169,7 @@ where
     let Some(_lingering) = start_lingering(lingering, b.lingering) else {
         return;
     };
-    let _ = timeout(b.linger, discard(&mut stream, b.head_max_bytes)).await;
+    let _ = timeout_at(deadline, discard(&mut stream, b.head_max_bytes)).await;
 }
 
 async fn discard<S: AsyncRead + Unpin>(stream: &mut S, max: usize) {
@@ -205,6 +219,14 @@ fn challenge_value(realm: &str) -> Option<HeaderValue> {
 }
 
 async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
+    let resp = answer(req, state).await;
+    if !state.ctx.progress.is_open() {
+        state.ctx.progress.forget();
+    }
+    resp
+}
+
+async fn answer(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     let ctx = &state.ctx;
     ctx.progress.headed();
     let classified = classify(
@@ -358,14 +380,19 @@ where
         _slot,
     } = pending;
     let parts = match upgrade.await {
-        Ok(upgraded) => upgraded.downcast::<TokioIo<S>>().ok(),
-        Err(_) => None,
+        Ok(upgraded) => upgraded
+            .downcast::<TokioIo<S>>()
+            .map_err(|_| CloseReason::Io(io::ErrorKind::Other)),
+        Err(_) => Err(CloseReason::PeerClosed),
     };
-    let Some(parts) = parts else {
-        if let Some(kind) = ctx.progress.close(0, 0, CloseReason::PeerClosed) {
-            ctx.record(kind);
+    let parts = match parts {
+        Ok(parts) => parts,
+        Err(reason) => {
+            if let Some(kind) = ctx.progress.close(0, 0, reason) {
+                ctx.record(kind);
+            }
+            return;
         }
-        return;
     };
     let b = ctx.config.bounds();
     let bounds = CopyBounds {
@@ -477,6 +504,21 @@ mod tests {
         );
         for bad in ["a\rb", "a\nb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{9b}b"] {
             assert_eq!(challenge_value(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hyper_internal_errors_are_named_by_description() {
+        assert!(names_internal(
+            "internal error inside Hyper and/or its dependencies, please report"
+        ));
+        for other in [
+            "invalid HTTP method parsed",
+            "invalid HTTP version parsed (found HTTP2 preface)",
+            "unexpected transfer-encoding parsed",
+            "x internal error inside Hyper",
+        ] {
+            assert!(!names_internal(other), "{other}");
         }
     }
 

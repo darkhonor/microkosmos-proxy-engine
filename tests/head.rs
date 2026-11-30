@@ -247,3 +247,34 @@ async fn peer_capacity_refusal_happens_before_reading() {
         Some((Stage::PeerCapacity, Some(503), "peer over capacity"))
     );
 }
+
+#[tokio::test]
+async fn a_later_head_error_carries_no_earlier_target() {
+    let h = harness(Opts {
+        policy: ScriptedPolicy::new(vec![Decision::Challenge { realm: "r".into() }]),
+        ..Opts::default()
+    })
+    .await;
+    let mut s = send(h.addr, connect_head("a.test:443", "").as_bytes()).await;
+    let (head, _) = read_response(&mut s).await;
+    assert_eq!(status(&head), 407);
+    s.write_all(b"\x01\x02 garbage\r\n\r\n").await.unwrap();
+    let head = read_head(&mut s).await;
+    assert_eq!(status(&head), 400, "{head}");
+    let e = h.audit.wait_refused().await;
+    assert_eq!(
+        refused(&e),
+        Some((Stage::Head, Some(400), "unparsable head"))
+    );
+    assert_eq!(e.target, None);
+    assert_eq!(e.ticket, None);
+}
+
+#[tokio::test]
+async fn an_h2_preface_is_recorded_with_no_status() {
+    let h = harness(Opts::default()).await;
+    let mut s = send(h.addr, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
+    assert!(read_to_close(&mut s).await.is_empty());
+    let e = h.audit.wait_refused().await;
+    assert_eq!(refused(&e), Some((Stage::Head, None, "unparsable head")));
+}
