@@ -20,6 +20,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Whether a request opens a tunnel or is forwarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestKind {
     /// A `CONNECT` tunnel.
     Tunnel,
@@ -74,6 +75,7 @@ pub enum Route {
 
 /// Basic credentials a client presented.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ProxyCredential {
     /// The user name.
     pub user: String,
@@ -102,6 +104,7 @@ pub(crate) fn decode_basic(value: &[u8]) -> Option<ProxyCredential> {
 
 /// A parsed proxy request offered to [`Policy`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ProxyRequest {
     /// Tunnel or forward.
     pub kind: RequestKind,

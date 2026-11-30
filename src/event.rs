@@ -10,6 +10,7 @@ use crate::seams::{RequestKind, Ticket};
 
 /// One audit record; it never carries secret bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Event {
     /// When the event occurred.
     pub at: SystemTime,
@@ -87,6 +88,7 @@ pub enum Stage {
 
 /// Whether a route went direct or through an upstream proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RouteKind {
     /// Direct to the target.
     Direct,
