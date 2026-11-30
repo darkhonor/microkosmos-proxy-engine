@@ -24,6 +24,25 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+impl Event {
+    /// Builds an event, as a consumer testing its [`Audit`](crate::Audit) needs to.
+    pub fn new(
+        at: SystemTime,
+        ticket: Option<Ticket>,
+        peer: Option<Peer>,
+        target: Option<(String, u16)>,
+        kind: EventKind,
+    ) -> Event {
+        Event {
+            at,
+            ticket,
+            peer,
+            target,
+            kind,
+        }
+    }
+}
+
 /// What an [`Event`] records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

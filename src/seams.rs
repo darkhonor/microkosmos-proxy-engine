@@ -83,6 +83,13 @@ pub struct ProxyCredential {
     pub password: Credential,
 }
 
+impl ProxyCredential {
+    /// Builds a credential, as a consumer testing its seams needs to.
+    pub fn new(user: String, password: Credential) -> ProxyCredential {
+        ProxyCredential { user, password }
+    }
+}
+
 /// Parses a `Proxy-Authorization` value; anything but well-formed Basic is `None`.
 pub(crate) fn decode_basic(value: &[u8]) -> Option<ProxyCredential> {
     let scheme = value.get(..5)?;
@@ -96,10 +103,10 @@ pub(crate) fn decode_basic(value: &[u8]) -> Option<ProxyCredential> {
     let decoded = &buf[..n];
     let colon = decoded.iter().position(|&b| b == b':')?;
     let user = std::str::from_utf8(&decoded[..colon]).ok()?.to_owned();
-    Some(ProxyCredential {
+    Some(ProxyCredential::new(
         user,
-        password: Credential::new(decoded[colon + 1..].to_vec()),
-    })
+        Credential::new(decoded[colon + 1..].to_vec()),
+    ))
 }
 
 /// A parsed proxy request offered to [`Policy`].
@@ -120,6 +127,29 @@ pub struct ProxyRequest {
     pub peer: Peer,
     /// Presented Basic credentials, if any.
     pub credential: Option<ProxyCredential>,
+}
+
+impl ProxyRequest {
+    /// Builds a request, as a consumer testing its [`Policy`] needs to.
+    pub fn new(
+        kind: RequestKind,
+        host: String,
+        port: u16,
+        method: http::Method,
+        uri: Option<http::Uri>,
+        peer: Peer,
+        credential: Option<ProxyCredential>,
+    ) -> ProxyRequest {
+        ProxyRequest {
+            kind,
+            host,
+            port,
+            method,
+            uri,
+            peer,
+            credential,
+        }
+    }
 }
 
 /// What an admission grants.
