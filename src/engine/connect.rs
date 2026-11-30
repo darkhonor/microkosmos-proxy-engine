@@ -109,7 +109,9 @@ async fn attempt(
     let mut screened_in = false;
     for ip in candidates {
         let addr = SocketAddr::new(ip, port);
-        ctx.progress.reached(Stage::Screen);
+        if screen.is_some() {
+            ctx.progress.reached(Stage::Screen);
+        }
         let verdict = match screen {
             _ if is_loop(addr, local) => Err("loop".to_owned()),
             Some(ticket) => ctx.seams.screen.check(ticket, host, ip),
@@ -134,11 +136,11 @@ async fn attempt(
             "connect failed",
         ))
     } else {
-        Err(refusal(
-            StatusCode::FORBIDDEN,
-            Stage::Screen,
-            first_refusal.unwrap_or_else(|| "no address".to_owned()),
-        ))
+        let reason = first_refusal.unwrap_or_else(|| "no address".to_owned());
+        Err(match screen {
+            Some(_) => refusal(StatusCode::FORBIDDEN, Stage::Screen, reason),
+            None => chain_refusal(&reason),
+        })
     }
 }
 

@@ -452,13 +452,13 @@ async fn an_upstream_equal_to_the_listener_is_refused() {
     for _ in 0..2 {
         let mut s = send(addr, connect_head("x.test:443", "").as_bytes()).await;
         let (head, _) = read_response(&mut s).await;
-        assert_eq!(status(&head), 403, "{head}");
+        assert_eq!(status(&head), 502, "{head}");
     }
     wait_until("both refused", || audit.events().len() == 2).await;
     for e in audit.events() {
         assert_eq!(
             refused(&e),
-            Some((Stage::Screen, Some(403), "loop")),
+            Some((Stage::Chain, Some(502), "loop")),
             "{e:?}"
         );
     }
@@ -621,4 +621,109 @@ async fn a_direct_forward_carries_no_chain_headers() {
     assert!(header_values(&seen, "forwarded").is_empty(), "{seen}");
     assert!(header_values(&seen, "x-invocation").is_empty(), "{seen}");
     assert_eq!(header_values(&seen, "via"), vec!["1.1 test"]);
+}
+
+#[tokio::test]
+async fn an_upstream_that_resolves_to_nothing_is_502() {
+    let h = harness(Opts {
+        policy: policy("t1"),
+        resolver: FixedResolver::new(&[("empty.test", &[])]),
+        upstreams: vec![microkosmos_proxy_engine::UpstreamProxy {
+            host: "empty.test".into(),
+            port: 3128,
+            basic: None,
+        }],
+        ..Opts::default()
+    })
+    .await;
+    let mut s = send(h.addr, connect_head("x.test:443", "").as_bytes()).await;
+    let (head, body) = read_response(&mut s).await;
+    assert_eq!((status(&head), body.as_str()), (502, "no address"));
+    let e = h.audit.wait_refused().await;
+    assert_eq!(refused(&e), Some((Stage::Chain, Some(502), "no address")));
+}
+
+#[tokio::test]
+async fn an_upstream_407_on_a_forward_is_502() {
+    let (h, mut rx) = chained(
+        Upstream::Answer(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+              Proxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\n\r\n",
+        ),
+        None,
+        Opts {
+            policy: policy("t1"),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let mut s = send(
+        h.addr,
+        b"GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+    )
+    .await;
+    let (head, body) = read_response(&mut s).await;
+    assert_eq!(
+        (status(&head), body.as_str()),
+        (502, "upstream proxy refused"),
+        "{head}"
+    );
+    assert!(header(&head, "proxy-authenticate").is_none(), "{head}");
+    upstream_saw(&mut rx).await;
+    let e = h.audit.wait_refused().await;
+    assert_eq!(
+        refused(&e),
+        Some((Stage::Chain, Some(502), "upstream proxy refused"))
+    );
+    assert_eq!(e.ticket, Some(Ticket::new("t1")));
+    let closed = h.audit.wait_closed().await;
+    assert!(matches!(
+        closed.kind,
+        EventKind::Closed {
+            reason: CloseReason::Io(std::io::ErrorKind::PermissionDenied),
+            ..
+        }
+    ));
+    wait_until("slot released", || h.capacity.admitted() == 0).await;
+}
+
+#[tokio::test]
+async fn a_silent_upstream_on_a_forward_is_504() {
+    let mut b = bounds();
+    b.upstream_head = Duration::from_millis(300);
+    let (h, mut rx) = chained(
+        Upstream::Silent,
+        None,
+        Opts {
+            bounds: b,
+            policy: policy("t1"),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let started = Instant::now();
+    let mut s = send(
+        h.addr,
+        b"GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+    )
+    .await;
+    let (head, body) = read_response(&mut s).await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        (status(&head), body.as_str()),
+        (504, "upstream head timed out")
+    );
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+    upstream_saw(&mut rx).await;
+    let closed = h.audit.wait_closed().await;
+    assert!(matches!(
+        closed.kind,
+        EventKind::Closed {
+            reason: CloseReason::Io(std::io::ErrorKind::TimedOut),
+            ..
+        }
+    ));
 }

@@ -528,6 +528,20 @@ pub(crate) async fn forward(
         Some(Ok(resp)) => resp,
     };
     clock.answered();
+    if chain.is_some() && resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        let refused = super::service::refuse(
+            ctx,
+            Stage::Chain,
+            StatusCode::BAD_GATEWAY,
+            "upstream proxy refused",
+        );
+        conclude(
+            ctx,
+            &clock,
+            CloseReason::Io(std::io::ErrorKind::PermissionDenied),
+        );
+        return refused;
+    }
     if !chunked_or_none(resp.headers()) {
         conclude(
             ctx,
