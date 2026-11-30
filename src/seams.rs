@@ -330,7 +330,7 @@ pub trait Hop: Send + Sync + 'static {
     /// The attribution header's name, constant per engine; `None` sends no attribution.
     ///
     /// The engine strips this header from every request it forwards, on every route, so a client cannot supply
-    /// it. A chained route refuses a framing, hop-by-hop, `Host`, `Via` or `Forwarded` name.
+    /// it. `Engine::new` refuses a framing, hop-by-hop, `Host`, `Via` or `Forwarded` name.
     fn attribution_name(&self) -> Option<http::HeaderName>;
 
     /// The attribution value for `ticket`, sent under [`Hop::attribution_name`] on chained requests, if any.

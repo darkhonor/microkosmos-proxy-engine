@@ -60,13 +60,6 @@ pub(crate) async fn open<'a>(
                     "no such upstream",
                 ));
             };
-            if attribution_name(ctx.seams.hop.as_ref()).is_err() {
-                return Err(refusal(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Stage::Chain,
-                    "reserved attribution header",
-                ));
-            }
             (proxy.host.as_str(), proxy.port, None, Some(proxy))
         }
     };

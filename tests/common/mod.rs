@@ -373,7 +373,8 @@ pub fn engine(
             audit: audit.clone(),
             hop: opts.hop,
         },
-    );
+    )
+    .unwrap();
     (engine, audit, policy, resolver, capacity)
 }
 

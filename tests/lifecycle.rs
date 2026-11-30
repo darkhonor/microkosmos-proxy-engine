@@ -209,7 +209,8 @@ async fn a_panicking_audit_never_stops_connections_being_served() {
             audit: Arc::new(PanickingAudit),
             hop: Arc::new(TestHop),
         },
-    );
+    )
+    .unwrap();
     let (addr, serve) = start(&engine).await;
     for n in 1..=2 {
         let mut s = send(addr, connect_head("x.test:443", "").as_bytes()).await;

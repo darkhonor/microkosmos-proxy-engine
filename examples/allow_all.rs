@@ -96,7 +96,8 @@ async fn main() -> std::io::Result<()> {
             audit: Arc::new(StdoutAudit),
             hop: Arc::new(ExampleHop),
         },
-    );
+    )
+    .map_err(std::io::Error::other)?;
     let listener = TcpListener::bind(&listen).await?;
     println!("listening on {}", listener.local_addr()?);
     engine.serve(TcpAcceptor::new(listener, None)).await

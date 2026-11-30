@@ -22,11 +22,11 @@ impl Policy for AllowAll {
     }
 }
 
-let engine = Engine::new(config, seams); // seams.policy = Arc::new(AllowAll), ...
+let engine = Engine::new(config, seams)?; // seams.policy = Arc::new(AllowAll), ...
 engine.serve(TcpAcceptor::new(listener, None)).await?;
 ```
 
-`Bounds` has no defaults: every timeout and size is the consumer's decision, and `EngineConfig::new` refuses, by field name, a zero and a duration above 100 years.
+`Bounds` has no defaults: every timeout and size is the consumer's decision, and `EngineConfig::new` refuses, by field name, a zero and a duration above 100 years. `Engine::new` refuses a `Hop` whose attribution header is a framing, hop-by-hop, `Host`, `Via` or `Forwarded` name.
 
 Interop results are in [docs/interop.md](docs/interop.md); measurements are in [docs/benchmarks.md](docs/benchmarks.md).
 

@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep, sleep_until, Instant};
 
-use crate::config::EngineConfig;
+use crate::config::{ConfigError, EngineConfig};
 use crate::discipline::{Capacity, Drain, DrainSignal};
 use crate::event::{CloseReason, Direction, Event, EventKind, Stage};
 use crate::peer::{is_setup_failure, Acceptor, Peer};
@@ -227,7 +227,12 @@ type ConnFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl Engine {
     /// Builds an engine; nothing listens until [`Engine::serve`].
-    pub fn new(config: EngineConfig, seams: Seams) -> Engine {
+    ///
+    /// A reserved [`Hop::attribution_name`] is refused.
+    pub fn new(config: EngineConfig, seams: Seams) -> Result<Engine, ConfigError> {
+        if let Err(name) = forward::attribution_name(seams.hop.as_ref()) {
+            return Err(ConfigError::ReservedAttribution { name });
+        }
         let b = config.bounds();
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
@@ -235,7 +240,7 @@ impl Engine {
             .max_buf_size(b.head_max_bytes)
             .max_headers(b.head_max_count)
             .keep_alive(true);
-        Engine {
+        Ok(Engine {
             inner: Arc::new(Inner {
                 config: Arc::new(config),
                 seams: Arc::new(seams),
@@ -243,7 +248,7 @@ impl Engine {
                 drain: Drain::new(),
                 lingering: Arc::new(AtomicUsize::new(0)),
             }),
-        }
+        })
     }
 
     /// Starts the drain: `serve` stops accepting, gives live connections the drain bound, then aborts them.
@@ -452,7 +457,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let audit = Arc::new(testing::Recording::default());
-        let engine = Engine::new(testing::config(), testing::seams(audit.clone(), 10));
+        let engine = Engine::new(testing::config(), testing::seams(audit.clone(), 10)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serving = engine.clone();

@@ -778,29 +778,29 @@ impl microkosmos_proxy_engine::Hop for HostHop {
     }
 }
 
-#[tokio::test]
-async fn a_reserved_attribution_name_refuses_every_chained_route() {
-    for request in [
-        connect_head("origin.test:443", ""),
-        "GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
-    ] {
-        let (up, mut rx) = upstream_proxy(Upstream::Answer(OK_HELLO)).await;
-        let h = harness(Opts {
-            upstreams: vec![upstream_at(up, None)],
-            hop: Arc::new(HostHop),
-            policy: policy("t1"),
-            ..Opts::default()
+#[test]
+fn engine_new_refuses_a_reserved_attribution_name() {
+    let seams = |hop: Arc<dyn microkosmos_proxy_engine::Hop>| microkosmos_proxy_engine::Seams {
+        policy: Arc::new(ScriptedPolicy::default()),
+        capacity: microkosmos_proxy_engine::CountingCapacity::new(Opts::default().caps),
+        resolver: Arc::new(FixedResolver::default()),
+        screen: Arc::new(AllowLoopback),
+        audit: Arc::new(RecordingAudit::default()),
+        hop,
+    };
+    let config =
+        || microkosmos_proxy_engine::EngineConfig::new(bounds(), Vec::new(), Vec::new()).unwrap();
+    let refused = microkosmos_proxy_engine::Engine::new(config(), seams(Arc::new(HostHop)));
+    assert_eq!(
+        refused.err(),
+        Some(microkosmos_proxy_engine::ConfigError::ReservedAttribution {
+            name: http::header::HOST
         })
-        .await;
-        let mut s = send(h.addr, request.as_bytes()).await;
-        let (head, _) = read_response(&mut s).await;
-        assert_eq!(status(&head), 500, "{head}");
-        let e = h.audit.wait_refused().await;
-        assert_eq!(
-            refused(&e),
-            Some((Stage::Chain, Some(500), "reserved attribution header"))
-        );
-        assert!(rx.try_recv().is_err());
-        wait_until("slot released", || h.capacity.admitted() == 0).await;
+    );
+    for hop in [
+        Arc::new(ChainHop) as Arc<dyn microkosmos_proxy_engine::Hop>,
+        Arc::new(TestHop),
+    ] {
+        assert!(microkosmos_proxy_engine::Engine::new(config(), seams(hop)).is_ok());
     }
 }

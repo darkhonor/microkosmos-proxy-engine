@@ -83,6 +83,11 @@ pub enum ConfigError {
         /// The bound's field name.
         field: &'static str,
     },
+    /// The `Hop` attribution header is a framing, hop-by-hop or engine-set name.
+    ReservedAttribution {
+        /// The refused header name.
+        name: http::HeaderName,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -93,6 +98,9 @@ impl fmt::Display for ConfigError {
                 write!(f, "head_max_bytes {got} is below the minimum {min}")
             }
             ConfigError::TooLarge { field } => write!(f, "bound {field} exceeds 100 years"),
+            ConfigError::ReservedAttribution { name } => {
+                write!(f, "attribution header {name} is reserved")
+            }
         }
     }
 }
@@ -336,6 +344,13 @@ mod tests {
         assert_eq!(
             ConfigError::TooLarge { field: "idle" }.to_string(),
             "bound idle exceeds 100 years"
+        );
+        assert_eq!(
+            ConfigError::ReservedAttribution {
+                name: http::header::HOST
+            }
+            .to_string(),
+            "attribution header host is reserved"
         );
     }
 }
