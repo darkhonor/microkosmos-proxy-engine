@@ -249,5 +249,9 @@ mod tests {
             io::ErrorKind::InvalidInput
         )));
         assert!(!is_setup_failure(&io::Error::other("x")));
+        assert_eq!(
+            setup_failed(&io::Error::from(io::ErrorKind::InvalidInput)).to_string(),
+            "accepted connection setup failed"
+        );
     }
 }

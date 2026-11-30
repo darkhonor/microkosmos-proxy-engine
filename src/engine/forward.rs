@@ -1089,6 +1089,7 @@ mod tests {
             (b"GET http://a.test/ HTTP/1.1\r\nProxy-Authorization: x\r\nConnection: proxy-authorization, host\r\n\r\n", true),
             (b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", true),
             (b"GET * HTTP/1.1\r\nConnection: ,,\r\n\r\n", true),
+            (b"GET / HTTP/1.1\r\nX-Fuzz: forged\r\nx-fuzz: again\r\n\r\n", true),
         ] {
             assert_eq!(fuzz_rewrite(input), checked, "{input:?}");
         }

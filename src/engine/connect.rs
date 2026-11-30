@@ -387,7 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_head_is_found_across_reads() {
-        let rows: [Row; 8] = [
+        let rows: [Row; 9] = [
             (&[b"HTTP/1.1 200 OK\r\n\r\nrest"], Ok(b"rest")),
             (&[b"HTTP/1.1 200 OK\r\n\r", b"\nrest"], Ok(b"rest")),
             (&[b"HTTP/1.1 200 OK\r\n", b"\r", b"\n"], Ok(b"")),
@@ -395,6 +395,7 @@ mod tests {
             (&[b"\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n"], Ok(b"")),
             (&[b"HTTP/1.1 407 No\r\n\r\n"], Err("upstream proxy refused")),
             (&[b"garbage\r\n\r\n"], Err("upstream proxy head invalid")),
+            (&[b"garbage"], Err("upstream proxy closed")),
             (
                 &[b"HTTP/1.1 200 OK\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\ne: 1\r\n\r\n"],
                 Err("upstream proxy head too large"),
