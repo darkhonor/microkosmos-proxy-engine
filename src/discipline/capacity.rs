@@ -308,6 +308,11 @@ mod tests {
     }
 
     #[test]
+    fn slot_debug_names_the_type() {
+        assert_eq!(format!("{:?}", Slot::new(())), "Slot");
+    }
+
+    #[test]
     fn a_poisoned_lock_still_counts() {
         let c = CountingCapacity::new(caps(9, None, 9, 9));
         let c2 = Arc::clone(&c);
