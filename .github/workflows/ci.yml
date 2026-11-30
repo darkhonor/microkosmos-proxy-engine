@@ -83,6 +83,7 @@ jobs:
           manifest-path: fuzz/Cargo.toml
           command: check
           arguments: --locked
+          command-arguments: --config fuzz/deny.toml
 
   deny:
     runs-on: ubuntu-24.04
