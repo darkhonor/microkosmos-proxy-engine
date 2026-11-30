@@ -1374,3 +1374,33 @@ async fn a_closing_connection_shuts_its_client_stream_down() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_undelivered_connect_200_leaves_no_open_relay_unclosed() {
+    let o = origin(move |mut s| async move {
+        let mut b = [0u8; 64];
+        while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
+    })
+    .await;
+    let mut b = bounds();
+    b.stall = Duration::from_secs(1);
+    let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
+    opts.bounds = b;
+    let (h, mut s) = choked_after(opts, 10, std::sync::Arc::default()).await;
+    s.write_all(connect_head(&format!("origin.test:{}", o.port()), "").as_bytes())
+        .await
+        .unwrap();
+    wait_until("decided", || h.policy.seen().len() == 1).await;
+    wait_until("connection ended", || h.capacity.peers() == 0).await;
+    let kinds = h.audit.kinds();
+    let opened = kinds
+        .iter()
+        .filter(|k| matches!(k, EventKind::Opened { .. }))
+        .count();
+    let closed = kinds
+        .iter()
+        .filter(|k| matches!(k, EventKind::Closed { .. }))
+        .count();
+    assert!(opened <= 1 && opened == closed, "{kinds:#?}");
+    assert_eq!(h.capacity.admitted(), 0);
+}

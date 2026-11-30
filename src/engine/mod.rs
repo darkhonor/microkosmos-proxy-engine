@@ -4,6 +4,8 @@ mod connect;
 mod forward;
 mod service;
 pub(crate) mod target;
+#[cfg(test)]
+mod testing;
 mod wire;
 
 use std::collections::HashMap;

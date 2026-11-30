@@ -50,6 +50,7 @@ struct Pending {
     upstream: TcpStream,
     prefix_down: Bytes,
     revocation: Revocation,
+    route: RouteKind,
     _slot: Slot,
 }
 
@@ -62,10 +63,27 @@ pub(crate) async fn run<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let reason = serve(stream, &ctx, http, lingering, exchanges).await;
+    if let Some(kind) = ctx.progress.close_counted(reason) {
+        ctx.record(kind);
+    }
+}
+
+/// Serves one connection; the reason any relay it leaves open ended.
+async fn serve<S>(
+    stream: S,
+    ctx: &ConnCtx,
+    http: http1::Builder,
+    lingering: Arc<AtomicUsize>,
+    exchanges: mpsc::Receiver<forward::Exchange>,
+) -> CloseReason
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     ctx.progress.reached(Stage::PeerCapacity);
     let Some(_peer_slot) = ctx.seams.capacity.admit_peer(&ctx.peer) else {
-        refuse_peer(stream, &ctx, &lingering).await;
-        return;
+        refuse_peer(stream, ctx, &lingering).await;
+        return CloseReason::PeerClosed;
     };
     ctx.progress.reached(Stage::Head);
     let state = Arc::new(ConnState {
@@ -88,10 +106,10 @@ pub(crate) async fn run<S>(
                 svc
             )
             .with_upgrades());
-        watch(conn.as_mut(), |c| c.graceful_shutdown(), exchanges, &ctx).await
+        watch(conn.as_mut(), |c| c.graceful_shutdown(), exchanges, ctx).await
     };
     let Some(ended) = ended else {
-        return;
+        return CloseReason::Stall(Direction::Down);
     };
     let pending = state
         .tunnel
@@ -99,7 +117,7 @@ pub(crate) async fn run<S>(
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     match (pending, ended) {
-        (Some(pending), _) => relay::<S>(pending, &ctx).await,
+        (Some(pending), _) => relay::<S>(pending, ctx).await,
         (None, Err(e)) => {
             if let Some((status, reason)) = head_refusal(&e, ctx.progress.has_headed()) {
                 ctx.record(EventKind::Refused {
@@ -111,6 +129,7 @@ pub(crate) async fn run<S>(
         }
         (None, Ok(())) => {}
     }
+    CloseReason::PeerClosed
 }
 
 fn head_refusal(e: &hyper::Error, headed: bool) -> Option<(Option<StatusCode>, &'static str)> {
@@ -371,7 +390,12 @@ fn challenge_value(realm: &str) -> Option<HeaderValue> {
 
 async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
     let resp = answer(req, state).await;
-    if !state.ctx.progress.is_open() {
+    let pending = state
+        .tunnel
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if !pending && !state.ctx.progress.is_open() {
         state.ctx.progress.forget();
     }
     resp
@@ -547,16 +571,12 @@ async fn admitted(
             }
         }
     };
-    ctx.progress.open();
-    ctx.record(EventKind::Opened {
-        kind: RequestKind::Tunnel,
-        route,
-    });
     *state.tunnel.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
         upgrade,
         upstream,
         prefix_down,
         revocation,
+        route,
         _slot: slot,
     });
     let mut resp = response(StatusCode::OK, Bytes::new());
@@ -574,23 +594,20 @@ where
         upstream,
         prefix_down,
         revocation,
+        route,
         _slot,
     } = pending;
-    let parts = match upgrade.await {
-        Ok(upgraded) => upgraded
-            .downcast::<TokioIo<Wire<S>>>()
-            .map_err(|_| CloseReason::Io(io::ErrorKind::Other)),
-        Err(_) => Err(CloseReason::PeerClosed),
+    let Ok(upgraded) = upgrade.await else {
+        return;
     };
-    let parts = match parts {
-        Ok(parts) => parts,
-        Err(reason) => {
-            if let Some(kind) = ctx.progress.close(0, 0, reason) {
-                ctx.record(kind);
-            }
-            return;
-        }
+    let Ok(parts) = upgraded.downcast::<TokioIo<Wire<S>>>() else {
+        return;
     };
+    ctx.progress.open();
+    ctx.record(EventKind::Opened {
+        kind: RequestKind::Tunnel,
+        route,
+    });
     let b = ctx.config.bounds();
     let bounds = CopyBounds {
         idle: b.idle,
@@ -665,7 +682,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing;
     use super::*;
+
+    #[tokio::test]
+    async fn a_relay_left_open_on_any_exit_is_closed() {
+        let audit = Arc::new(testing::Recording::default());
+        let (ctx, handed, _drain) = testing::ctx(testing::seams(audit.clone(), 0));
+        ctx.progress.open();
+        let (server, client) = tokio::io::duplex(1024);
+        drop(client);
+        let http = http1::Builder::new();
+        timeout(
+            std::time::Duration::from_secs(10),
+            run(server, ctx.clone(), http, Arc::default(), handed),
+        )
+        .await
+        .unwrap();
+        assert!(!ctx.progress.is_open());
+        let closed: Vec<_> = audit
+            .kinds()
+            .into_iter()
+            .filter_map(|k| match k {
+                EventKind::Closed { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![CloseReason::PeerClosed]);
+    }
 
     #[test]
     fn statuses_outside_4xx_and_5xx_become_500() {
