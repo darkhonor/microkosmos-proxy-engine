@@ -72,7 +72,11 @@ impl Hop for BenchHop {
         None
     }
 
-    fn attribution(&self, _ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
+    fn attribution_name(&self) -> Option<http::HeaderName> {
+        None
+    }
+
+    fn attribution(&self, _ticket: &Ticket) -> Option<http::HeaderValue> {
         None
     }
 }

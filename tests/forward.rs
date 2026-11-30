@@ -1404,3 +1404,30 @@ async fn an_undelivered_connect_200_leaves_no_open_relay_unclosed() {
     assert!(opened <= 1 && opened == closed, "{kinds:#?}");
     assert_eq!(h.capacity.admitted(), 0);
 }
+
+#[tokio::test]
+async fn a_client_attribution_header_never_reaches_an_origin() {
+    for hop in [
+        std::sync::Arc::new(ChainHop) as std::sync::Arc<dyn microkosmos_proxy_engine::Hop>,
+        std::sync::Arc::new(NamedHop),
+    ] {
+        let (o, mut rx) = recording_origin(OK_HELLO).await;
+        let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
+        opts.hop = hop;
+        let h = harness(opts).await;
+        let p = o.port();
+        let mut s = send(
+            h.addr,
+            format!(
+                "GET http://origin.test:{p}/ HTTP/1.1\r\nHost: origin.test\r\n\
+                 X-Invocation: spoofed\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let (head, _) = response_with_body(&mut s).await;
+        assert_eq!(status(&head), 200, "{head}");
+        let (seen, _) = received(&mut rx).await;
+        assert!(headers_named(&seen, "x-invocation").is_empty(), "{seen}");
+    }
+}

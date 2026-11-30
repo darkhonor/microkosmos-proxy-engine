@@ -92,7 +92,11 @@ impl Hop for Plain {
         None
     }
 
-    fn attribution(&self, _ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
+    fn attribution_name(&self) -> Option<HeaderName> {
+        None
+    }
+
+    fn attribution(&self, _ticket: &Ticket) -> Option<HeaderValue> {
         None
     }
 }

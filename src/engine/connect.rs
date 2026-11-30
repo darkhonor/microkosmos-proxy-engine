@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use super::forward::attribution_name;
 use super::ConnCtx;
 use crate::config::UpstreamProxy;
 use crate::event::Stage;
@@ -59,6 +60,13 @@ pub(crate) async fn open<'a>(
                     "no such upstream",
                 ));
             };
+            if attribution_name(ctx.seams.hop.as_ref()).is_err() {
+                return Err(refusal(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Stage::Chain,
+                    "reserved attribution header",
+                ));
+            }
             (proxy.host.as_str(), proxy.port, None, Some(proxy))
         }
     };
@@ -187,7 +195,7 @@ fn connect_head(
     if let Some(value) = hop.forwarded_for() {
         field(b"Forwarded", value.as_bytes());
     }
-    if let Some((name, value)) = hop.attribution(ticket) {
+    if let (Ok(Some(name)), Some(value)) = (attribution_name(hop), hop.attribution(ticket)) {
         field(name.as_str().as_bytes(), value.as_bytes());
     }
     let credential = upstream
@@ -297,11 +305,12 @@ mod tests {
             Some(http::HeaderValue::from_static("for=a"))
         }
 
-        fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
-            Some((
-                http::HeaderName::from_static("x-t"),
-                http::HeaderValue::from_str(ticket.as_str()).ok()?,
-            ))
+        fn attribution_name(&self) -> Option<http::HeaderName> {
+            Some(http::HeaderName::from_static("x-t"))
+        }
+
+        fn attribution(&self, ticket: &Ticket) -> Option<http::HeaderValue> {
+            http::HeaderValue::from_str(ticket.as_str()).ok()
         }
     }
 
@@ -329,6 +338,40 @@ mod tests {
         let head = connect_head("a.test:443", &TestHop, &Ticket::new("t1"), &up);
         assert!(head.ends_with(b"x-t: t1\r\n\r\n"));
         assert_eq!(head.capacity(), head.len());
+    }
+
+    struct HostHop;
+
+    impl Hop for HostHop {
+        fn via(&self) -> http::HeaderValue {
+            http::HeaderValue::from_static("1.1 e")
+        }
+
+        fn forwarded_for(&self) -> Option<http::HeaderValue> {
+            None
+        }
+
+        fn attribution_name(&self) -> Option<http::HeaderName> {
+            Some(http::header::HOST)
+        }
+
+        fn attribution(&self, _ticket: &Ticket) -> Option<http::HeaderValue> {
+            Some(http::HeaderValue::from_static("evil.test"))
+        }
+    }
+
+    #[test]
+    fn a_reserved_attribution_name_stays_out_of_the_connect_head() {
+        let up = UpstreamProxy {
+            host: "up".into(),
+            port: 1,
+            basic: None,
+        };
+        let head = connect_head("a.test:443", &HostHop, &Ticket::new("t1"), &up);
+        assert_eq!(
+            &head[..],
+            &b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nVia: 1.1 e\r\n\r\n"[..]
+        );
     }
 
     #[test]

@@ -294,8 +294,14 @@ pub trait Hop: Send + Sync + 'static {
     /// The host's own address for `Forwarded: for=` (RFC 7239) on chained requests; constant per engine (design 6.6).
     fn forwarded_for(&self) -> Option<http::HeaderValue>;
 
-    /// An attribution header for `ticket` on chained requests, if any.
-    fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)>;
+    /// The attribution header's name, constant per engine; `None` sends no attribution.
+    ///
+    /// The engine strips this header from every request it forwards, on every route, so a client cannot supply
+    /// it. A chained route refuses a framing, hop-by-hop, `Host`, `Via` or `Forwarded` name.
+    fn attribution_name(&self) -> Option<http::HeaderName>;
+
+    /// The attribution value for `ticket`, sent under [`Hop::attribution_name`] on chained requests, if any.
+    fn attribution(&self, ticket: &Ticket) -> Option<http::HeaderValue>;
 }
 
 #[cfg(test)]

@@ -727,3 +727,80 @@ async fn a_silent_upstream_on_a_forward_is_504() {
         }
     ));
 }
+
+#[tokio::test]
+async fn a_client_attribution_header_never_reaches_the_upstream() {
+    for (hop, want) in [
+        (
+            Arc::new(ChainHop) as Arc<dyn microkosmos_proxy_engine::Hop>,
+            vec!["t1"],
+        ),
+        (Arc::new(NamedHop), vec![]),
+    ] {
+        let (up, mut rx) = upstream_proxy(Upstream::Answer(OK_HELLO)).await;
+        let h = harness(Opts {
+            upstreams: vec![upstream_at(up, None)],
+            hop,
+            policy: policy("t1"),
+            ..Opts::default()
+        })
+        .await;
+        let mut s = send(
+            h.addr,
+            b"GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\
+              X-Invocation: spoofed\r\nx-invocation: again\r\n\r\n",
+        )
+        .await;
+        let (head, _) = read_response(&mut s).await;
+        assert_eq!(status(&head), 200, "{head}");
+        let seen = upstream_saw(&mut rx).await;
+        assert_eq!(header_values(&seen, "x-invocation"), want, "{seen}");
+    }
+}
+
+struct HostHop;
+
+impl microkosmos_proxy_engine::Hop for HostHop {
+    fn via(&self) -> http::HeaderValue {
+        http::HeaderValue::from_static("1.1 test")
+    }
+
+    fn forwarded_for(&self) -> Option<http::HeaderValue> {
+        None
+    }
+
+    fn attribution_name(&self) -> Option<http::HeaderName> {
+        Some(http::header::HOST)
+    }
+
+    fn attribution(&self, _ticket: &Ticket) -> Option<http::HeaderValue> {
+        Some(http::HeaderValue::from_static("evil.test"))
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_attribution_name_refuses_every_chained_route() {
+    for request in [
+        connect_head("origin.test:443", ""),
+        "GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
+    ] {
+        let (up, mut rx) = upstream_proxy(Upstream::Answer(OK_HELLO)).await;
+        let h = harness(Opts {
+            upstreams: vec![upstream_at(up, None)],
+            hop: Arc::new(HostHop),
+            policy: policy("t1"),
+            ..Opts::default()
+        })
+        .await;
+        let mut s = send(h.addr, request.as_bytes()).await;
+        let (head, _) = read_response(&mut s).await;
+        assert_eq!(status(&head), 500, "{head}");
+        let e = h.audit.wait_refused().await;
+        assert_eq!(
+            refused(&e),
+            Some((Stage::Chain, Some(500), "reserved attribution header"))
+        );
+        assert!(rx.try_recv().is_err());
+        wait_until("slot released", || h.capacity.admitted() == 0).await;
+    }
+}

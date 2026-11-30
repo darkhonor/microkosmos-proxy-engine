@@ -234,7 +234,11 @@ impl Hop for TestHop {
         None
     }
 
-    fn attribution(&self, _ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
+    fn attribution_name(&self) -> Option<http::HeaderName> {
+        None
+    }
+
+    fn attribution(&self, _ticket: &Ticket) -> Option<http::HeaderValue> {
         None
     }
 }
@@ -251,11 +255,33 @@ impl Hop for ChainHop {
         Some(http::HeaderValue::from_static("for=192.0.2.9"))
     }
 
-    fn attribution(&self, ticket: &Ticket) -> Option<(http::HeaderName, http::HeaderValue)> {
-        Some((
-            http::HeaderName::from_static("x-invocation"),
-            http::HeaderValue::from_str(ticket.as_str()).ok()?,
-        ))
+    fn attribution_name(&self) -> Option<http::HeaderName> {
+        Some(http::HeaderName::from_static("x-invocation"))
+    }
+
+    fn attribution(&self, ticket: &Ticket) -> Option<http::HeaderValue> {
+        http::HeaderValue::from_str(ticket.as_str()).ok()
+    }
+}
+
+/// A `Hop` that names `x-invocation` for attribution but has no value for any ticket.
+pub struct NamedHop;
+
+impl Hop for NamedHop {
+    fn via(&self) -> http::HeaderValue {
+        http::HeaderValue::from_static("1.1 test")
+    }
+
+    fn forwarded_for(&self) -> Option<http::HeaderValue> {
+        None
+    }
+
+    fn attribution_name(&self) -> Option<http::HeaderName> {
+        Some(http::HeaderName::from_static("x-invocation"))
+    }
+
+    fn attribution(&self, _ticket: &Ticket) -> Option<http::HeaderValue> {
+        None
     }
 }
 

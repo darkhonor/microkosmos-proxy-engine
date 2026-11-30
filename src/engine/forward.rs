@@ -68,6 +68,20 @@ fn strip_hop_by_hop(headers: &mut HeaderMap, keep_length: bool) {
     }
 }
 
+/// Whether the engine refuses `name` as an attribution header: it frames the message, is hop-by-hop, or the
+/// engine sets it itself.
+pub(crate) fn reserved(name: &HeaderName) -> bool {
+    HOP_BY_HOP.contains(&name.as_str()) || [CONTENT_LENGTH, HOST, VIA, FORWARDED].contains(name)
+}
+
+/// The hop's attribution name, unless it is reserved.
+pub(crate) fn attribution_name(hop: &dyn Hop) -> Result<Option<HeaderName>, HeaderName> {
+    match hop.attribution_name() {
+        Some(name) if reserved(&name) => Err(name),
+        named => Ok(named),
+    }
+}
+
 /// The `Host` spelling of `host`:`port`: IPv6 bracketed, port 80 omitted.
 fn host_text(host: &str, port: u16) -> String {
     let host = if host.contains(':') {
@@ -120,6 +134,10 @@ pub(crate) fn rewrite_request(
     parts.uri = target(&parts.uri, host, port, form);
     parts.version = Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers, false);
+    let attribution = attribution_name(hop).ok().flatten();
+    if let Some(name) = &attribution {
+        parts.headers.remove(name);
+    }
     parts.headers.remove(HOST);
     if let Ok(value) = HeaderValue::from_str(&host_text(host, port)) {
         parts.headers.insert(HOST, value);
@@ -129,7 +147,7 @@ pub(crate) fn rewrite_request(
         if let Some(value) = hop.forwarded_for() {
             parts.headers.append(FORWARDED, value);
         }
-        if let Some((name, value)) = hop.attribution(ticket) {
+        if let (Some(name), Some(value)) = (attribution, hop.attribution(ticket)) {
             parts.headers.insert(name, value);
         }
     }
@@ -576,11 +594,12 @@ impl Hop for FuzzHop {
         Some(HeaderValue::from_static("for=fuzz"))
     }
 
-    fn attribution(&self, ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
-        Some((
-            HeaderName::from_static("x-fuzz"),
-            HeaderValue::from_str(ticket.as_str()).ok()?,
-        ))
+    fn attribution_name(&self) -> Option<HeaderName> {
+        Some(HeaderName::from_static("x-fuzz"))
+    }
+
+    fn attribution(&self, ticket: &Ticket) -> Option<HeaderValue> {
+        HeaderValue::from_str(ticket.as_str()).ok()
     }
 }
 
@@ -633,7 +652,11 @@ pub fn fuzz_rewrite(bytes: &[u8]) -> bool {
             chained
         );
         let attributed: Vec<_> = parts.headers.get_all("x-fuzz").iter().collect();
-        assert_eq!(attributed == ["fuzz-ticket"], chained);
+        if chained {
+            assert_eq!(attributed, ["fuzz-ticket"]);
+        } else {
+            assert!(attributed.is_empty());
+        }
     }
     for method in [Method::GET, Method::HEAD] {
         let mut response = Response::new(());
@@ -669,7 +692,11 @@ mod tests {
             None
         }
 
-        fn attribution(&self, _ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
+        fn attribution_name(&self) -> Option<HeaderName> {
+            None
+        }
+
+        fn attribution(&self, _ticket: &Ticket) -> Option<HeaderValue> {
             None
         }
     }
@@ -735,11 +762,12 @@ mod tests {
             Some(HeaderValue::from_static("for=h"))
         }
 
-        fn attribution(&self, ticket: &Ticket) -> Option<(HeaderName, HeaderValue)> {
-            Some((
-                HeaderName::from_static("x-inv"),
-                HeaderValue::from_str(ticket.as_str()).unwrap(),
-            ))
+        fn attribution_name(&self) -> Option<HeaderName> {
+            Some(HeaderName::from_static("x-inv"))
+        }
+
+        fn attribution(&self, ticket: &Ticket) -> Option<HeaderValue> {
+            HeaderValue::from_str(ticket.as_str()).ok()
         }
     }
 
@@ -749,7 +777,7 @@ mod tests {
         let mut p = request("http://x/", &client);
         rewrite_request(&mut p, "x", 80, TargetForm::Origin, &ChainHop, None);
         assert_eq!(values(&p.headers, "forwarded"), vec!["for=c"]);
-        assert_eq!(values(&p.headers, "x-inv"), vec!["forged"]);
+        assert!(values(&p.headers, "x-inv").is_empty());
         assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
 
         let mut p = request("http://x/", &client);
@@ -765,6 +793,82 @@ mod tests {
         assert_eq!(values(&p.headers, "forwarded"), vec!["for=c", "for=h"]);
         assert_eq!(values(&p.headers, "x-inv"), vec!["t1"]);
         assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
+    }
+
+    struct Reserved(&'static str);
+
+    impl Hop for Reserved {
+        fn via(&self) -> HeaderValue {
+            HeaderValue::from_static("1.1 engine")
+        }
+
+        fn forwarded_for(&self) -> Option<HeaderValue> {
+            None
+        }
+
+        fn attribution_name(&self) -> Option<HeaderName> {
+            Some(HeaderName::from_static(self.0))
+        }
+
+        fn attribution(&self, _ticket: &Ticket) -> Option<HeaderValue> {
+            Some(HeaderValue::from_static("injected"))
+        }
+    }
+
+    const RESERVED: [&str; 13] = [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "te",
+        "trailer",
+        "upgrade",
+        "transfer-encoding",
+        "content-length",
+        "host",
+        "via",
+        "forwarded",
+    ];
+
+    #[test]
+    fn framing_hop_by_hop_and_engine_names_are_reserved() {
+        for name in RESERVED {
+            assert!(reserved(&HeaderName::from_static(name)), "{name}");
+            assert_eq!(
+                attribution_name(&Reserved(name)),
+                Err(HeaderName::from_static(name))
+            );
+        }
+        for name in ["x-invocation", "content-type", "authorization"] {
+            assert!(!reserved(&HeaderName::from_static(name)), "{name}");
+        }
+        assert_eq!(attribution_name(&TestHop), Ok(None));
+        assert_eq!(
+            attribution_name(&ChainHop),
+            Ok(Some(HeaderName::from_static("x-inv")))
+        );
+    }
+
+    #[test]
+    fn a_reserved_attribution_name_is_never_inserted() {
+        let ticket = Ticket::new("t1");
+        for name in RESERVED {
+            let mut p = request("http://x/", &[]);
+            rewrite_request(
+                &mut p,
+                "x",
+                80,
+                TargetForm::Absolute,
+                &Reserved(name),
+                Some(&ticket),
+            );
+            assert!(
+                !p.headers.iter().any(|(_, v)| v == "injected"),
+                "{name}: {:?}",
+                p.headers
+            );
+        }
     }
 
     #[test]
