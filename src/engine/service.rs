@@ -72,15 +72,17 @@ pub(crate) async fn run<S>(
         let state = Arc::clone(&svc_state);
         async move { Ok::<_, Infallible>(handle(req, &state).await) }
     });
-    let mut conn = pin!(http
-        .serve_connection(TokioIo::new(stream), svc)
-        .with_upgrades());
-    let mut drain = ctx.drain.clone();
-    let ended = tokio::select! {
-        ended = conn.as_mut() => ended,
-        _ = drain.started() => {
-            conn.as_mut().graceful_shutdown();
-            conn.await
+    let ended = {
+        let mut conn = pin!(http
+            .serve_connection(TokioIo::new(stream), svc)
+            .with_upgrades());
+        let mut drain = ctx.drain.clone();
+        tokio::select! {
+            ended = conn.as_mut() => ended,
+            _ = drain.started() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
         }
     };
     let pending = state

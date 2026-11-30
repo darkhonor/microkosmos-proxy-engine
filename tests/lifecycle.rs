@@ -334,3 +334,37 @@ async fn a_fatal_accept_error_is_returned() {
     assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     assert!(audit.events().is_empty());
 }
+
+struct Buffered(TcpAcceptor);
+
+impl Acceptor for Buffered {
+    type Stream = tokio::io::BufStream<TcpStream>;
+
+    fn accept(&mut self) -> BoxFuture<'_, io::Result<(Self::Stream, Peer)>> {
+        Box::pin(async move {
+            let (s, peer) = self.0.accept().await?;
+            Ok((tokio::io::BufStream::new(s), peer))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_buffered_client_stream_is_flushed() {
+    let (origin, _) = echo_origin().await;
+    let (engine, ..) = engine(Opts {
+        resolver: FixedResolver::new(&[("origin.test", &[loopback()])]),
+        ..Opts::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = engine.clone();
+    let serve = tokio::spawn(async move {
+        serving
+            .serve(Buffered(TcpAcceptor::new(listener, None)))
+            .await
+    });
+    let mut s = open(addr, &format!("origin.test:{}", origin.port())).await;
+    echo(&mut s, b"flushed").await;
+    engine.shutdown();
+    bounded(serve).await.unwrap().unwrap();
+}
