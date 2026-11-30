@@ -277,7 +277,7 @@ impl Screen for PublicOnly {
     }
 }
 
-/// Receives audit events; implementations must not block.
+/// Receives audit events; implementations must not block and must not panic.
 pub trait Audit: Send + Sync + 'static {
     /// Records `event`.
     fn record(&self, event: Event);

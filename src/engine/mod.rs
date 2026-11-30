@@ -257,7 +257,8 @@ impl Engine {
 
     /// Serves `acceptor` until [`Engine::shutdown`], then returns once every connection has ended.
     ///
-    /// A listener error that is not transient is returned at once; live connections then run on under the supervisor.
+    /// A listener error that is not transient is returned at once, and live connections run on under the
+    /// supervisor; a supervisor that has ended is an error too.
     pub async fn serve<A: Acceptor>(&self, mut acceptor: A) -> io::Result<()> {
         let inner = &self.inner;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -294,7 +295,7 @@ impl Engine {
                         Arc::clone(&inner.lingering),
                         handed,
                     ));
-                    let _ = tx.send((conn, ctx));
+                    hand_off(&tx, conn, ctx)?;
                 }
                 Err(e) if is_transient(&e) => {
                     inner.seams.audit.record(Event {
@@ -321,12 +322,22 @@ impl Engine {
     }
 }
 
+fn hand_off(
+    tx: &mpsc::UnboundedSender<(ConnFuture, ConnCtx)>,
+    conn: ConnFuture,
+    ctx: ConnCtx,
+) -> io::Result<()> {
+    tx.send((conn, ctx))
+        .map_err(|_| io::Error::other("the connection supervisor has ended"))
+}
+
 async fn supervise(
     mut rx: mpsc::UnboundedReceiver<(ConnFuture, ConnCtx)>,
     mut drain: DrainSignal,
     grace: Duration,
 ) {
     let mut tasks = JoinSet::new();
+    let mut recorders = JoinSet::new();
     let mut watched = HashMap::new();
     let mut receiving = true;
     let mut armed = false;
@@ -350,10 +361,11 @@ async fn supervise(
                 let ctx = watched.remove(&id);
                 if let (Some(ctx), Some(err)) = (ctx, err) {
                     if let Some(kind) = ctx.abnormal(&err) {
-                        ctx.record(kind);
+                        recorders.spawn(async move { ctx.record(kind) });
                     }
                 }
             }
+            Some(_) = recorders.join_next() => {}
             _ = drain.started(), if !armed => {
                 armed = true;
                 let now = Instant::now();
@@ -365,6 +377,7 @@ async fn supervise(
             }
         }
     }
+    while recorders.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -394,6 +407,17 @@ mod tests {
             );
         }
         assert!(!is_transient(&io::Error::from(io::ErrorKind::InvalidInput)));
+    }
+
+    #[tokio::test]
+    async fn a_dead_supervisor_is_an_error() {
+        let audit: Arc<dyn Audit> = Arc::new(testing::Recording::default());
+        let (ctx, _handed, _drain) = testing::ctx(testing::seams(audit, 1));
+        let (tx, rx) = mpsc::unbounded_channel();
+        hand_off(&tx, Box::pin(async {}), ctx.clone()).unwrap();
+        drop(rx);
+        let err = hand_off(&tx, Box::pin(async {}), ctx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
     }
 
     #[test]

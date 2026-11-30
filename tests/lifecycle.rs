@@ -178,6 +178,49 @@ async fn a_panicking_policy_ends_only_its_connection() {
     .await;
 }
 
+struct PanickingAudit;
+
+impl microkosmos_proxy_engine::Audit for PanickingAudit {
+    fn record(&self, _event: microkosmos_proxy_engine::Event) {
+        panic!("audit panic");
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[tokio::test]
+async fn a_panicking_audit_never_stops_connections_being_served() {
+    let policy = Arc::new(ScriptedPolicy::new(vec![
+        Decision::Refuse {
+            status: StatusCode::FORBIDDEN,
+            reason: "no".into(),
+        },
+        Decision::Refuse {
+            status: StatusCode::FORBIDDEN,
+            reason: "no".into(),
+        },
+    ]));
+    let engine = microkosmos_proxy_engine::Engine::new(
+        microkosmos_proxy_engine::EngineConfig::new(bounds(), Vec::new(), Vec::new()).unwrap(),
+        microkosmos_proxy_engine::Seams {
+            policy: policy.clone(),
+            capacity: microkosmos_proxy_engine::CountingCapacity::new(Opts::default().caps),
+            resolver: Arc::new(FixedResolver::default()),
+            screen: Arc::new(AllowLoopback),
+            audit: Arc::new(PanickingAudit),
+            hop: Arc::new(TestHop),
+        },
+    );
+    let (addr, serve) = start(&engine).await;
+    for n in 1..=2 {
+        let mut s = send(addr, connect_head("x.test:443", "").as_bytes()).await;
+        wait_until("decided", || policy.seen().len() == n).await;
+        read_to_close(&mut s).await;
+    }
+    assert!(!serve.is_finished());
+    engine.shutdown();
+    bounded(serve).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_drains_then_aborts() {
     let (origin, _) = echo_origin().await;
