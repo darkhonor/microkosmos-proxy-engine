@@ -113,19 +113,16 @@ impl Leg {
         cx: &mut Context<'_>,
         deadlines: &mut Deadlines,
         writer: Pin<&mut W>,
-    ) -> Result<bool, CloseReason>
+    ) -> Result<(), CloseReason>
     where
         W: AsyncWrite + ?Sized,
     {
-        match writer.poll_flush(cx) {
-            Poll::Ready(res) => {
-                res.map_err(|e| self.from.other().failed(e.kind()))?;
-                self.unflushed = false;
-                deadlines.drained(self.dir);
-                Ok(true)
-            }
-            Poll::Pending => Ok(false),
+        if let Poll::Ready(res) = writer.poll_flush(cx) {
+            res.map_err(|e| self.from.other().failed(e.kind()))?;
+            self.unflushed = false;
+            deadlines.drained(self.dir);
         }
+        Ok(())
     }
 
     /// One read, write, flush and shutdown attempt each; `Ok(true)` if any made progress.
@@ -159,7 +156,7 @@ impl Leg {
                     moved = true;
                 }
                 Poll::Pending if self.unflushed => {
-                    moved |= self.poll_flush(cx, deadlines, writer.as_mut())?;
+                    self.poll_flush(cx, deadlines, writer.as_mut())?;
                 }
                 Poll::Pending => {}
             }
@@ -180,7 +177,7 @@ impl Leg {
         }
         if self.held().is_empty() && self.eof {
             if self.unflushed {
-                moved |= self.poll_flush(cx, deadlines, writer.as_mut())?;
+                self.poll_flush(cx, deadlines, writer.as_mut())?;
             }
             if !self.unflushed {
                 if let Poll::Ready(res) = writer.poll_shutdown(cx) {
@@ -921,6 +918,26 @@ mod tests {
                 CloseReason::Io(ErrorKind::TimedOut)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direction_that_wrote_nothing_is_not_flushed() {
+        let (_client, client_end) = duplex(1024);
+        let (upstream_end, _origin) = duplex(1024);
+        let faults = Faults {
+            flush: Some(ErrorKind::BrokenPipe),
+            ..Faults::default()
+        };
+        let running = start(
+            client_end,
+            Failing {
+                inner: upstream_end,
+                faults,
+            },
+            b"",
+            bounds(512),
+        );
+        assert_eq!(running.copy.await.unwrap().reason, CloseReason::Idle);
     }
 
     #[tokio::test(start_paused = true)]
