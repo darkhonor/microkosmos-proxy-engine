@@ -263,7 +263,6 @@ where
     let mut started = pin!(drain.started());
     let mut drain_at: Option<Instant> = None;
     let mut current: Option<Current> = None;
-    let mut armed: Option<Instant> = None;
     let mut sleep = pin!(sleep_until(Instant::now()));
     poll_fn(|cx| {
         let now = Instant::now();
@@ -312,13 +311,9 @@ where
                 return Poll::Ready(None);
             }
             let Some(next) = next_deadline(current.as_ref(), ctx) else {
-                armed = None;
                 break;
             };
-            if armed != Some(next) {
-                armed = Some(next);
-                sleep.as_mut().reset(rearm_at(next, now));
-            }
+            sleep.as_mut().reset(rearm_at(next, now));
             if sleep.as_mut().poll(cx).is_pending() {
                 break;
             }
@@ -327,7 +322,6 @@ where
                     cx.waker().wake_by_ref();
                 }
             }
-            armed = None;
         }
         Poll::Pending
     })

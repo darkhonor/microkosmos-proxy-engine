@@ -797,7 +797,7 @@ async fn a_client_that_stops_reading_stalls_out() {
         Some(CloseReason::Stall(Direction::Down))
     );
     assert!(
-        start.elapsed() < Duration::from_secs(4),
+        (Duration::from_millis(900)..Duration::from_secs(4)).contains(&start.elapsed()),
         "{:?}",
         start.elapsed()
     );
@@ -859,7 +859,7 @@ async fn an_origin_that_stops_reading_stalls_out() {
         Some(CloseReason::Stall(Direction::Up))
     );
     assert!(
-        start.elapsed() < Duration::from_secs(4),
+        (Duration::from_millis(900)..Duration::from_secs(4)).contains(&start.elapsed()),
         "{:?}",
         start.elapsed()
     );
@@ -1088,6 +1088,7 @@ async fn a_forward_that_finishes_inside_the_drain_is_done() {
 struct Choked {
     inner: TcpStream,
     budget: usize,
+    shut: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl tokio::io::AsyncRead for Choked {
@@ -1128,11 +1129,16 @@ impl tokio::io::AsyncWrite for Choked {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        self.shut.store(true, std::sync::atomic::Ordering::SeqCst);
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
-struct ChokedAcceptor(TcpListener);
+struct ChokedAcceptor(
+    TcpListener,
+    usize,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl microkosmos_proxy_engine::Acceptor for ChokedAcceptor {
     type Stream = Choked;
@@ -1149,7 +1155,8 @@ impl microkosmos_proxy_engine::Acceptor for ChokedAcceptor {
             Ok((
                 Choked {
                     inner,
-                    budget: 2048,
+                    budget: self.1,
+                    shut: self.2.clone(),
                 },
                 microkosmos_proxy_engine::Peer::new(microkosmos_proxy_engine::PeerAddr::Tcp {
                     local,
@@ -1162,11 +1169,20 @@ impl microkosmos_proxy_engine::Acceptor for ChokedAcceptor {
 
 /// An engine whose client-facing writes stop after 2 KiB, as if the client stopped reading, and a client.
 async fn choked(opts: Opts) -> (Harness, TcpStream) {
+    choked_after(opts, 2048, std::sync::Arc::default()).await
+}
+
+async fn choked_after(
+    opts: Opts,
+    budget: usize,
+    shut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Harness, TcpStream) {
     let (engine, audit, policy, resolver, capacity) = engine(opts);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serving = engine.clone();
-    let serve = tokio::spawn(async move { serving.serve(ChokedAcceptor(listener)).await });
+    let serve =
+        tokio::spawn(async move { serving.serve(ChokedAcceptor(listener, budget, shut)).await });
     let client = TcpStream::connect(addr).await.unwrap();
     (
         Harness {
@@ -1223,7 +1239,7 @@ async fn a_response_tail_the_client_never_reads_stalls_out() {
         Some(CloseReason::Stall(Direction::Down))
     );
     assert!(
-        start.elapsed() < Duration::from_secs(4),
+        (Duration::from_millis(900)..Duration::from_secs(4)).contains(&start.elapsed()),
         "{:?}",
         start.elapsed()
     );
@@ -1252,7 +1268,7 @@ async fn a_refusal_the_client_never_reads_is_cut() {
     h.audit.wait_refused().await;
     wait_until("peer slot released", || h.capacity.peers() == 0).await;
     assert!(
-        start.elapsed() < Duration::from_secs(4),
+        (Duration::from_millis(900)..Duration::from_secs(4)).contains(&start.elapsed()),
         "{:?}",
         start.elapsed()
     );
@@ -1329,4 +1345,32 @@ async fn upstream_head_starts_when_the_body_is_sent() {
         elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
         "{elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn a_closing_connection_shuts_its_client_stream_down() {
+    let (o, _rx) = recording_origin(OK_HELLO).await;
+    let shut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, mut s) = choked_after(
+        opts_for(ScriptedPolicy::default()),
+        usize::MAX,
+        shut.clone(),
+    )
+    .await;
+    s.write_all(
+        format!(
+            "GET http://origin.test:{}/ HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n",
+            o.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let got = read_to_close(&mut s).await;
+    assert!(got.ends_with(b"hello"), "{}", String::from_utf8_lossy(&got));
+    h.audit.wait_closed().await;
+    wait_until("client stream shut down", || {
+        shut.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
 }

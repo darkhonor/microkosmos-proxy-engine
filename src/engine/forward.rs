@@ -264,7 +264,6 @@ pub(crate) struct Metered {
     clock: Arc<ExchangeClock>,
     dir: Direction,
     held: bool,
-    ended: bool,
 }
 
 impl Metered {
@@ -275,7 +274,6 @@ impl Metered {
             clock: Arc::clone(clock),
             dir,
             held: false,
-            ended: false,
         }
     }
 
@@ -310,13 +308,7 @@ impl Body for Metered {
                 }
             }
             Poll::Ready(Some(Err(_))) => conclude(&this.ctx, &this.clock, this.failed()),
-            Poll::Ready(None) => {
-                this.ended = true;
-                if this.dir == Direction::Up {
-                    this.clock.sent(now);
-                }
-            }
-            Poll::Pending => {}
+            Poll::Ready(None) | Poll::Pending => {}
         }
         polled
     }
@@ -335,10 +327,7 @@ impl Drop for Metered {
         self.clock.settled(self.dir);
         match self.dir {
             Direction::Up => self.clock.sent(Instant::now()),
-            Direction::Down if self.ended || self.inner.is_end_stream() => {
-                self.ctx.delivery.await_flush(Arc::clone(&self.clock));
-            }
-            Direction::Down => {}
+            Direction::Down => self.ctx.delivery.await_flush(Arc::clone(&self.clock)),
         }
     }
 }
