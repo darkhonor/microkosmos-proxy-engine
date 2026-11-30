@@ -117,6 +117,7 @@ impl ConnProgress {
     /// A request ended without opening a relay: its labels must not reach a later head's events.
     pub(crate) fn forget(&self) {
         let mut l = self.labels();
+        l.stage = Some(Stage::Head);
         l.ticket = None;
         l.target = None;
     }
@@ -544,6 +545,7 @@ mod tests {
         let l = p.labels();
         assert_eq!((l.target.clone(), l.ticket.clone()), (None, None));
         drop(l);
+        assert_eq!(p.stage(), Stage::Head);
         assert!(!p.is_open());
         p.open();
         assert!(p.is_open());

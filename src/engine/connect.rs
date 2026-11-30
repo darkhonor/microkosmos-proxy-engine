@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::StatusCode;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -256,7 +256,11 @@ fn chain_refusal(reason: &str) -> Refusal {
 }
 
 /// Reads the upstream proxy's reply head into at most `max` bytes; a `2xx` gives what followed it.
-async fn reply(upstream: &mut TcpStream, max: usize, max_headers: usize) -> Result<Bytes, Refusal> {
+async fn reply<R: AsyncRead + Unpin>(
+    upstream: &mut R,
+    max: usize,
+    max_headers: usize,
+) -> Result<Bytes, Refusal> {
     let mut buf = vec![0u8; max];
     let mut filled = 0;
     loop {
@@ -267,23 +271,35 @@ async fn reply(upstream: &mut TcpStream, max: usize, max_headers: usize) -> Resu
             Ok(0) | Err(_) => return Err(chain_refusal("upstream proxy closed")),
             Ok(n) => n,
         };
+        let scan = filled.saturating_sub(2);
         filled += n;
-        match status(&buf[..filled], max_headers) {
-            Ok(None) => {}
-            Ok(Some((200..=299, len))) => return Ok(Bytes::copy_from_slice(&buf[len..filled])),
-            Ok(Some(_)) => return Err(chain_refusal("upstream proxy refused")),
-            Err(httparse::Error::TooManyHeaders) => {
-                return Err(chain_refusal("upstream proxy head too large"))
-            }
-            Err(_) => return Err(chain_refusal("upstream proxy head invalid")),
+        if !ends_head(&buf[scan..filled]) {
+            continue;
         }
+        let mut headers = vec![httparse::EMPTY_HEADER; max_headers];
+        return match status(&buf[..filled], &mut headers) {
+            Ok(None) => continue,
+            Ok(Some((200..=299, len))) => Ok(Bytes::copy_from_slice(&buf[len..filled])),
+            Ok(Some(_)) => Err(chain_refusal("upstream proxy refused")),
+            Err(httparse::Error::TooManyHeaders) => {
+                Err(chain_refusal("upstream proxy head too large"))
+            }
+            Err(_) => Err(chain_refusal("upstream proxy head invalid")),
+        };
     }
 }
 
+/// Whether `bytes` hold a blank line, the end of a head (`\n\n` or `\n\r\n`).
+fn ends_head(bytes: &[u8]) -> bool {
+    bytes.windows(2).any(|w| w == b"\n\n") || bytes.windows(3).any(|w| w == b"\n\r\n")
+}
+
 /// A complete response head's status and length; `None` while it is partial.
-fn status(bytes: &[u8], max_headers: usize) -> Result<Option<(u16, usize)>, httparse::Error> {
-    let mut headers = vec![httparse::EMPTY_HEADER; max_headers];
-    let mut response = httparse::Response::new(&mut headers);
+fn status<'b>(
+    bytes: &'b [u8],
+    headers: &mut [httparse::Header<'b>],
+) -> Result<Option<(u16, usize)>, httparse::Error> {
+    let mut response = httparse::Response::new(headers);
     Ok(match response.parse(bytes)? {
         httparse::Status::Complete(len) => response.code.map(|code| (code, len)),
         httparse::Status::Partial => None,
@@ -338,6 +354,66 @@ mod tests {
         let head = connect_head("a.test:443", &TestHop, &Ticket::new("t1"), &up);
         assert!(head.ends_with(b"x-t: t1\r\n\r\n"));
         assert_eq!(head.capacity(), head.len());
+    }
+
+    struct Chunks(std::collections::VecDeque<&'static [u8]>);
+
+    impl AsyncRead for Chunks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.0.pop_front() {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.0.push_front(&chunk[n..]);
+                }
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn reply_to(chunks: &[&'static [u8]], max: usize) -> Result<Bytes, String> {
+        let mut r = Chunks(chunks.iter().copied().collect());
+        reply(&mut r, max, 4).await.map_err(|r| r.reason)
+    }
+
+    type Row = (
+        &'static [&'static [u8]],
+        Result<&'static [u8], &'static str>,
+    );
+
+    #[tokio::test]
+    async fn a_reply_head_is_found_across_reads() {
+        let rows: [Row; 8] = [
+            (&[b"HTTP/1.1 200 OK\r\n\r\nrest"], Ok(b"rest")),
+            (&[b"HTTP/1.1 200 OK\r\n\r", b"\nrest"], Ok(b"rest")),
+            (&[b"HTTP/1.1 200 OK\r\n", b"\r", b"\n"], Ok(b"")),
+            (&[b"HTTP/1.1 200 OK\n", b"\nxy"], Ok(b"xy")),
+            (&[b"\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n"], Ok(b"")),
+            (&[b"HTTP/1.1 407 No\r\n\r\n"], Err("upstream proxy refused")),
+            (&[b"garbage\r\n\r\n"], Err("upstream proxy head invalid")),
+            (
+                &[b"HTTP/1.1 200 OK\r\na: 1\r\nb: 1\r\nc: 1\r\nd: 1\r\ne: 1\r\n\r\n"],
+                Err("upstream proxy head too large"),
+            ),
+        ];
+        for (chunks, want) in rows {
+            let got = reply_to(chunks, 64).await;
+            assert_eq!(got.as_deref().map_err(String::as_str), want, "{chunks:?}");
+        }
+        let trickle: Vec<&'static [u8]> = b"HTTP/1.1 200 OK\r\n\r\nz".chunks(1).collect();
+        assert_eq!(reply_to(&trickle, 64).await.unwrap(), &b""[..]);
+        assert_eq!(
+            reply_to(&[b"HTTP/1.1 200 OK\r\nX: 0123456789\r\n"], 24).await,
+            Err("upstream proxy head too large".into())
+        );
+        assert_eq!(
+            reply_to(&[b"HTTP/1.1 200"], 64).await,
+            Err("upstream proxy closed".into())
+        );
     }
 
     struct HostHop;
