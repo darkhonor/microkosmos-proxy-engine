@@ -339,6 +339,7 @@ mod tests {
             ("64:ff9b::7f00:1", "loopback"),
             ("2002:c0a8:0101::", "private"),
             ("2002:7f00:1::", "loopback"),
+            ("2002:c000:0200::", "documentation"),
         ];
         for (addr, class) in rows {
             assert_eq!(refuse(addr), format!("address is {class}"), "{addr}");
@@ -363,6 +364,8 @@ mod tests {
             "::ffff:1.1.1.1",
             "::1.1.1.1",
             "100:0:0:1::1",
+            "64::1",
+            "1:ff9b::1",
             "2001:db9::1",
             "fe00::1",
         ] {
