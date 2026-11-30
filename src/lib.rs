@@ -4,6 +4,7 @@
 
 mod config;
 mod credential;
+mod discipline;
 mod event;
 mod peer;
 mod revocation;
@@ -11,6 +12,7 @@ mod seams;
 
 pub use config::{Bounds, ConfigError, EngineConfig, UpstreamProxy};
 pub use credential::Credential;
+pub use discipline::{Capacity, CountingCapacity, CountingCaps, Slot};
 pub use event::{CloseReason, Direction, Event, EventKind, RouteKind, Stage};
 pub use peer::{Acceptor, Peer, PeerAddr, TcpAcceptor};
 pub use revocation::{revocation, Revocation, RevokeReason, Revoker};
