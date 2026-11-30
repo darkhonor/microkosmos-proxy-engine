@@ -381,7 +381,7 @@ mod tests {
     }
 
     async fn bounded<F: std::future::Future>(body: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(30), body)
+        tokio::time::timeout(Duration::from_secs(5), body)
             .await
             .expect("the test did not finish in real time")
     }
