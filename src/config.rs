@@ -13,7 +13,7 @@ pub struct Bounds {
     pub head_read: Duration,
     /// Largest request or response head in bytes (at least 8192, at most `isize::MAX`).
     pub head_max_bytes: usize,
-    /// hyper's header-count limit for the server and client legs (at most 6,548).
+    /// hyper's header-count limit for the server and client legs (at most 6,400).
     pub head_max_count: usize,
     /// Time allowed for a policy decision.
     pub decide: Duration,
@@ -120,8 +120,8 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 const HEAD_MAX_MIN: usize = 8192;
-// http 1.x HeaderMap can panic on growth once 6,554 distinct entries exist; forwarding adds up to five.
-const HEAD_COUNT_MAX: usize = 6_548;
+// Rests on http 1.x's HeaderMap growth limit of 6,554 distinct entries, with margin for the forward path's six inserts.
+const HEAD_COUNT_MAX: usize = 6_400;
 const SIZE_MAX: usize = isize::MAX as usize;
 const DURATION_MAX: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -323,18 +323,18 @@ mod tests {
     }
 
     #[test]
-    fn head_max_count_above_6548_is_refused() {
+    fn head_max_count_above_6400_is_refused() {
         let mut b = bounds();
-        b.head_max_count = 6_548;
+        b.head_max_count = 6_400;
         assert!(build(b).is_ok());
         let mut b = bounds();
-        b.head_max_count = 6_549;
+        b.head_max_count = 6_401;
         assert_eq!(
             build(b).unwrap_err(),
             ConfigError::TooMany {
                 field: "head_max_count",
-                max: 6_548,
-                got: 6_549
+                max: 6_400,
+                got: 6_401
             }
         );
     }

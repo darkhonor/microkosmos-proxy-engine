@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::MaxSizeReached;
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, FORWARDED, HOST, PROXY_AUTHORIZATION,
     TRANSFER_ENCODING, VIA,
@@ -130,7 +131,7 @@ pub(crate) fn rewrite_request(
     form: TargetForm,
     hop: &dyn Hop,
     chain: Option<&Ticket>,
-) {
+) -> Result<(), MaxSizeReached> {
     parts.uri = target(&parts.uri, host, port, form);
     parts.version = Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers, false);
@@ -140,17 +141,18 @@ pub(crate) fn rewrite_request(
     }
     parts.headers.remove(HOST);
     if let Ok(value) = HeaderValue::from_str(&host_text(host, port)) {
-        parts.headers.insert(HOST, value);
+        parts.headers.try_insert(HOST, value)?;
     }
-    parts.headers.append(VIA, hop.via());
+    parts.headers.try_append(VIA, hop.via())?;
     if let Some(ticket) = chain {
         if let Some(value) = hop.forwarded_for() {
-            parts.headers.append(FORWARDED, value);
+            parts.headers.try_append(FORWARDED, value)?;
         }
         if let (Some(name), Some(value)) = (attribution, hop.attribution(ticket)) {
-            parts.headers.insert(name, value);
+            parts.headers.try_insert(name, value)?;
         }
     }
+    Ok(())
 }
 
 /// Rewrites an origin's response head for the client; a `HEAD` response keeps its `Content-Length`.
@@ -158,10 +160,11 @@ pub(crate) fn rewrite_response(
     parts: &mut http::response::Parts,
     request_method: &Method,
     hop: &dyn Hop,
-) {
+) -> Result<(), MaxSizeReached> {
     parts.version = Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers, request_method == Method::HEAD);
-    parts.headers.append(VIA, hop.via());
+    parts.headers.try_append(VIA, hop.via())?;
+    Ok(())
 }
 
 /// Whether `headers` name no transfer coding, or only `chunked`.
@@ -486,36 +489,53 @@ pub(crate) async fn forward(
         None => (TargetForm::Origin, RouteKind::Direct),
         Some(_) => (TargetForm::Absolute, RouteKind::Chain),
     };
-    ctx.progress.open();
-    ctx.record(EventKind::Opened {
-        kind: RequestKind::Forward,
-        route,
-    });
-    let clock = Arc::new(ExchangeClock::new(Instant::now(), b, slot));
     let method = req.method().clone();
     let (mut parts, body) = req.into_parts();
-    rewrite_request(
+    let credential = chain
+        .and_then(|proxy| proxy.basic.as_ref())
+        .and_then(|(user, password)| connect::basic(user, password))
+        .and_then(|value| HeaderValue::from_bytes(&value).ok());
+    let chunked = !body.is_end_stream() && body.size_hint().exact().is_none();
+    let rewritten = rewrite_request(
         &mut parts,
         &host,
         port,
         form,
         ctx.seams.hop.as_ref(),
         chain.map(|_| &ticket),
-    );
-    let credential = chain
-        .and_then(|proxy| proxy.basic.as_ref())
-        .and_then(|(user, password)| connect::basic(user, password))
-        .and_then(|value| HeaderValue::from_bytes(&value).ok());
-    if let Some(mut value) = credential {
-        value.set_sensitive(true);
-        parts.headers.insert(PROXY_AUTHORIZATION, value);
-    }
-    let body = Metered::new(body, ctx, &clock, Direction::Up);
-    if !body.is_end_stream() && body.size_hint().exact().is_none() {
-        parts
+    )
+    .and_then(|()| match credential {
+        Some(mut value) => {
+            value.set_sensitive(true);
+            parts
+                .headers
+                .try_insert(PROXY_AUTHORIZATION, value)
+                .map(drop)
+        }
+        None => Ok(()),
+    })
+    .and_then(|()| match chunked {
+        true => parts
             .headers
-            .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            .try_insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"))
+            .map(drop),
+        false => Ok(()),
+    });
+    if rewritten.is_err() {
+        return super::service::refuse(
+            ctx,
+            Stage::Head,
+            StatusCode::BAD_REQUEST,
+            "too many headers",
+        );
     }
+    ctx.progress.open();
+    ctx.record(EventKind::Opened {
+        kind: RequestKind::Forward,
+        route,
+    });
+    let clock = Arc::new(ExchangeClock::new(Instant::now(), b, slot));
+    let body = Metered::new(body, ctx, &clock, Direction::Up);
     let _ = ctx
         .exchanges
         .send(Exchange {
@@ -569,7 +589,14 @@ pub(crate) async fn forward(
         return plain(StatusCode::BAD_GATEWAY, "unsupported transfer-coding");
     }
     let (mut parts, body) = resp.into_parts();
-    rewrite_response(&mut parts, &method, ctx.seams.hop.as_ref());
+    if rewrite_response(&mut parts, &method, ctx.seams.hop.as_ref()).is_err() {
+        conclude(
+            ctx,
+            &clock,
+            CloseReason::Io(std::io::ErrorKind::InvalidData),
+        );
+        return plain(StatusCode::BAD_GATEWAY, "upstream head too large");
+    }
     Response::from_parts(
         parts,
         ForwardBody(Kind::Relayed(Metered::new(
@@ -636,7 +663,7 @@ pub fn fuzz_rewrite(bytes: &[u8]) -> bool {
         *request.uri_mut() = uri.clone();
         *request.headers_mut() = map.clone();
         let (mut parts, ()) = request.into_parts();
-        rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop, chain);
+        assert!(rewrite_request(&mut parts, "origin.test", 8080, form, &FuzzHop, chain).is_ok());
         assert_eq!(parts.headers.get_all(HOST).iter().count(), 1);
         assert!(clean(&parts.headers, false));
         assert!(parts.uri.path().starts_with('/'));
@@ -662,7 +689,7 @@ pub fn fuzz_rewrite(bytes: &[u8]) -> bool {
         let mut response = Response::new(());
         *response.headers_mut() = map.clone();
         let (mut parts, ()) = response.into_parts();
-        rewrite_response(&mut parts, &method, &FuzzHop);
+        assert!(rewrite_response(&mut parts, &method, &FuzzHop).is_ok());
         assert!(clean(&parts.headers, method == Method::HEAD));
     }
     true
@@ -726,7 +753,7 @@ mod tests {
             ("http://a.test:81/%2e/", "/%2e/"),
         ] {
             let mut p = request(uri, &[]);
-            rewrite_request(&mut p, "a.test", 81, TargetForm::Origin, &TestHop, None);
+            rewrite_request(&mut p, "a.test", 81, TargetForm::Origin, &TestHop, None).unwrap();
             assert_eq!(p.uri.to_string(), want, "{uri}");
             assert!(p.uri.authority().is_none());
         }
@@ -746,7 +773,7 @@ mod tests {
             ),
         ] {
             let mut p = request(uri, &[]);
-            rewrite_request(&mut p, host, port, TargetForm::Absolute, &TestHop, None);
+            rewrite_request(&mut p, host, port, TargetForm::Absolute, &TestHop, None).unwrap();
             assert_eq!(p.uri.to_string(), want, "{uri}");
         }
     }
@@ -775,7 +802,7 @@ mod tests {
     fn chain_headers_go_only_on_a_chain() {
         let client = [("x-inv", "forged"), ("forwarded", "for=c")];
         let mut p = request("http://x/", &client);
-        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &ChainHop, None);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &ChainHop, None).unwrap();
         assert_eq!(values(&p.headers, "forwarded"), vec!["for=c"]);
         assert!(values(&p.headers, "x-inv").is_empty());
         assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
@@ -789,7 +816,8 @@ mod tests {
             TargetForm::Absolute,
             &ChainHop,
             Some(&ticket),
-        );
+        )
+        .unwrap();
         assert_eq!(values(&p.headers, "forwarded"), vec!["for=c", "for=h"]);
         assert_eq!(values(&p.headers, "x-inv"), vec!["t1"]);
         assert_eq!(values(&p.headers, "via"), vec!["1.1 engine"]);
@@ -862,13 +890,47 @@ mod tests {
                 TargetForm::Absolute,
                 &Reserved(name),
                 Some(&ticket),
-            );
+            )
+            .unwrap();
             assert!(
                 !p.headers.iter().any(|(_, v)| v == "injected"),
                 "{name}: {:?}",
                 p.headers
             );
         }
+    }
+
+    fn full() -> HeaderMap {
+        let mut map = HeaderMap::new();
+        let mut i = 0;
+        while let Ok(name) = HeaderName::from_bytes(format!("x-{i}").as_bytes()) {
+            if map.try_insert(name, HeaderValue::from_static("v")).is_err() {
+                return map;
+            }
+            i += 1;
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_full_header_map_is_an_error_not_a_panic() {
+        let mut p = request("http://x/", &[]);
+        p.headers = full();
+        let ticket = Ticket::new("t1");
+        assert!(rewrite_request(
+            &mut p,
+            "x",
+            80,
+            TargetForm::Absolute,
+            &ChainHop,
+            Some(&ticket)
+        )
+        .is_err());
+        let mut r = Response::new(()).into_parts().0;
+        r.headers = full();
+        assert!(rewrite_response(&mut r, &Method::GET, &TestHop).is_err());
+        let mut r = Response::new(()).into_parts().0;
+        assert!(rewrite_response(&mut r, &Method::GET, &TestHop).is_ok());
     }
 
     #[test]
@@ -881,7 +943,7 @@ mod tests {
             ("192.0.2.1", 1, "192.0.2.1:1"),
         ] {
             let mut p = request("http://x/", &[("host", "evil.test"), ("host", "b")]);
-            rewrite_request(&mut p, host, port, TargetForm::Origin, &TestHop, None);
+            rewrite_request(&mut p, host, port, TargetForm::Origin, &TestHop, None).unwrap();
             assert_eq!(values(&p.headers, "host"), vec![want], "{host}");
         }
     }
@@ -909,7 +971,7 @@ mod tests {
                 ("via", "1.0 a"),
             ],
         );
-        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None).unwrap();
         let mut names: Vec<_> = p.headers.keys().map(|k| k.as_str().to_owned()).collect();
         names.sort();
         assert_eq!(names, vec!["host", "via", "x-d"]);
@@ -941,14 +1003,14 @@ mod tests {
             ("content-length", "5"),
         ];
         let mut p = response(&all);
-        rewrite_response(&mut p, &Method::GET, &TestHop);
+        rewrite_response(&mut p, &Method::GET, &TestHop).unwrap();
         let mut names: Vec<_> = p.headers.keys().map(|k| k.as_str().to_owned()).collect();
         names.sort();
         assert_eq!(names, vec!["via", "x-d"]);
         assert_eq!(p.version, Version::HTTP_11);
 
         let mut p = response(&all);
-        rewrite_response(&mut p, &Method::HEAD, &TestHop);
+        rewrite_response(&mut p, &Method::HEAD, &TestHop).unwrap();
         assert_eq!(values(&p.headers, "content-length"), vec!["5"]);
         assert!(!p.headers.contains_key(TRANSFER_ENCODING));
     }
@@ -959,7 +1021,7 @@ mod tests {
             "http://x/",
             &[("connection", ",, bad name,\t"), ("x-d", "1")],
         );
-        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None);
+        rewrite_request(&mut p, "x", 80, TargetForm::Origin, &TestHop, None).unwrap();
         assert!(p.headers.contains_key("x-d"));
     }
 

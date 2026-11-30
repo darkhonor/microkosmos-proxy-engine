@@ -17,7 +17,8 @@ tokio = { version = "1.47", default-features = false, features = ["rt-multi-thre
 hyper = { version = "1.11", default-features = false, features = ["http1", "server", "client"] }
 # 0.1.2: rt::TokioTimer, which header_read_timeout needs, first shipped in 0.1.2.
 hyper-util = { version = "0.1.2", default-features = false, features = ["tokio"] }
-http = "1"
+# 1.1: HeaderMap::try_insert and try_append, which turn a full map into an error instead of a panic.
+http = "1.1"
 # 0.1: Full over http-body 1, present since 0.1.0; 0.x minors break API.
 http-body-util = "0.1"
 # 1.2.1: the oldest bytes tokio 1.47 accepts; below it the direct-minimal-versions build does not resolve.
