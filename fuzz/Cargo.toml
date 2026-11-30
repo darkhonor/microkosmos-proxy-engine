@@ -9,6 +9,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+# 0.4: fuzz_target! over a byte slice, as 0.4 spells it; 0.x minors break API.
 libfuzzer-sys = "0.4"
 microkosmos-proxy-engine = { path = "..", features = ["fuzzing"] }
 
