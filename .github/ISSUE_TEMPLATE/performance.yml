@@ -1,0 +1,26 @@
+name: Performance
+description: A measured gap, with the method that produced it.
+labels: [performance]
+body:
+  - type: textarea
+    id: measurement
+    attributes:
+      label: Measurement
+      description: The numbers, how many runs, and the spread between them. Compare against direct and, where it applies, another proxy on the same host.
+    validations: { required: true }
+  - type: textarea
+    id: method
+    attributes:
+      label: Method
+      description: Host (CPU, vCPUs, memory, OS, kernel), toolchain, and the exact command, for example `cargo bench --bench connect` or the comparison harness in docs/benchmarks.md.
+    validations: { required: true }
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: Hypothesis
+      description: Where you think the time goes, and the profile or experiment that would confirm or rule it out. A hypothesis is not a finding until it is measured.
+  - type: textarea
+    id: guarantees
+    attributes:
+      label: Guarantees at stake
+      description: Would a fix touch a bound, the audit trail, slot accounting or half-close handling? Say which.
