@@ -59,19 +59,22 @@ struct Counts {
 }
 
 /// A [`Capacity`] that counts held slots against fixed limits.
-#[derive(Debug)]
 pub struct CountingCapacity {
+    inner: Arc<Shared>,
+}
+
+struct Shared {
     caps: CountingCaps,
     counts: Mutex<Counts>,
 }
 
 struct PeerGuard {
-    cap: Arc<CountingCapacity>,
+    shared: Arc<Shared>,
     ip: Option<IpAddr>,
 }
 
 struct KeyGuard {
-    cap: Arc<CountingCapacity>,
+    shared: Arc<Shared>,
     key: CapacityKey,
 }
 
@@ -81,45 +84,67 @@ fn peer_ip(peer: &Peer) -> Option<IpAddr> {
     }
 }
 
+impl fmt::Debug for CountingCapacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = self
+            .inner
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("CountingCapacity")
+            .field("caps", &self.inner.caps)
+            .field("peers", &c.peers)
+            .field("admitted", &c.admitted)
+            .field("keys_held", &c.keys.len())
+            .field("peer_ips_held", &c.peer_ips.len())
+            .finish()
+    }
+}
+
+impl Shared {
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl CountingCapacity {
     /// A counter with `caps`.
     pub fn new(caps: CountingCaps) -> Arc<CountingCapacity> {
         Arc::new(CountingCapacity {
-            caps,
-            counts: Mutex::new(Counts::default()),
+            inner: Arc::new(Shared {
+                caps,
+                counts: Mutex::new(Counts::default()),
+            }),
         })
     }
 
     /// Peers currently admitted.
     pub fn peers(&self) -> u64 {
-        self.counts().peers
+        self.inner.counts().peers
     }
 
     /// Keyed slots currently held.
     pub fn admitted(&self) -> u64 {
-        self.counts().admitted
+        self.inner.counts().admitted
     }
 
     /// Distinct keys with a held slot.
     pub fn keys_held(&self) -> usize {
-        self.counts().keys.len()
+        self.inner.counts().keys.len()
     }
 
     /// Distinct peer IPs with a held slot.
     pub fn peer_ips_held(&self) -> usize {
-        self.counts().peer_ips.len()
+        self.inner.counts().peer_ips.len()
     }
 
-    fn counts(&self) -> MutexGuard<'_, Counts> {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn take_peer(self: &Arc<Self>, ip: Option<IpAddr>) -> Option<Slot> {
-        let mut c = self.counts();
-        if c.peers >= self.caps.peer_total {
+    fn take_peer(&self, ip: Option<IpAddr>) -> Option<Slot> {
+        let shared = &self.inner;
+        let mut c = shared.counts();
+        if c.peers >= shared.caps.peer_total {
             return None;
         }
-        let limited = ip.zip(self.caps.per_peer_ip);
+        let limited = ip.zip(shared.caps.per_peer_ip);
         if let Some((ip, max)) = limited {
             if c.peer_ips.get(&ip).copied().unwrap_or(0) >= max {
                 return None;
@@ -130,28 +155,29 @@ impl CountingCapacity {
             *c.peer_ips.entry(ip).or_insert(0) += 1;
         }
         Some(Slot::new(PeerGuard {
-            cap: Arc::clone(self),
+            shared: Arc::clone(shared),
             ip: limited.map(|(ip, _)| ip),
         }))
     }
 
-    fn take_key(self: &Arc<Self>, key: &CapacityKey) -> Option<Slot> {
-        let mut c = self.counts();
-        if c.admitted >= self.caps.total
-            || c.keys.get(key).copied().unwrap_or(0) >= self.caps.per_key
+    fn take_key(&self, key: &CapacityKey) -> Option<Slot> {
+        let shared = &self.inner;
+        let mut c = shared.counts();
+        if c.admitted >= shared.caps.total
+            || c.keys.get(key).copied().unwrap_or(0) >= shared.caps.per_key
         {
             return None;
         }
         c.admitted += 1;
         *c.keys.entry(key.clone()).or_insert(0) += 1;
         Some(Slot::new(KeyGuard {
-            cap: Arc::clone(self),
+            shared: Arc::clone(shared),
             key: key.clone(),
         }))
     }
 }
 
-impl Capacity for Arc<CountingCapacity> {
+impl Capacity for CountingCapacity {
     fn admit_peer(&self, peer: &Peer) -> Option<Slot> {
         self.take_peer(peer_ip(peer))
     }
@@ -163,7 +189,7 @@ impl Capacity for Arc<CountingCapacity> {
 
 impl Drop for PeerGuard {
     fn drop(&mut self) {
-        let mut c = self.cap.counts();
+        let mut c = self.shared.counts();
         c.peers = c.peers.saturating_sub(1);
         if let Some(ip) = self.ip {
             if let Some(n) = c.peer_ips.get_mut(&ip) {
@@ -178,7 +204,7 @@ impl Drop for PeerGuard {
 
 impl Drop for KeyGuard {
     fn drop(&mut self) {
-        let mut c = self.cap.counts();
+        let mut c = self.shared.counts();
         c.admitted = c.admitted.saturating_sub(1);
         if let Some(n) = c.keys.get_mut(&self.key) {
             *n -= 1;
@@ -313,11 +339,30 @@ mod tests {
     }
 
     #[test]
+    fn it_coerces_to_a_trait_object() {
+        let c = CountingCapacity::new(caps(9, None, 9, 9));
+        let d: Arc<dyn Capacity> = c.clone();
+        let _s = d.admit(&CapacityKey::new("a")).unwrap();
+        let _p = d.admit_peer(&peer("192.0.2.1")).unwrap();
+        assert_eq!((c.admitted(), c.peers()), (1, 1));
+    }
+
+    #[test]
+    fn debug_shows_counts_never_keys_or_ips() {
+        let c = CountingCapacity::new(caps(9, Some(9), 9, 9));
+        let _s = c.admit(&CapacityKey::new("secret-identity")).unwrap();
+        let _p = c.admit_peer(&peer("192.0.2.77")).unwrap();
+        let out = format!("{c:?}");
+        assert!(!out.contains("secret-identity") && !out.contains("192.0.2.77"));
+        assert!(out.contains("admitted: 1") && out.contains("peers: 1"));
+    }
+
+    #[test]
     fn a_poisoned_lock_still_counts() {
         let c = CountingCapacity::new(caps(9, None, 9, 9));
         let c2 = Arc::clone(&c);
         let _ = std::thread::spawn(move || {
-            let _g = c2.counts.lock().unwrap();
+            let _g = c2.inner.counts.lock().unwrap();
             panic!("poison");
         })
         .join();
