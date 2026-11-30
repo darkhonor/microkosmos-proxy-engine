@@ -155,7 +155,7 @@ pub async fn run(
         a_p99_us: us(pct(&a, 0.99)),
         b_gib_s: gib_per_s(scale.bulk_bytes, b_elapsed),
         c_gib_s: gib_per_s(c_bytes, c_elapsed),
-        d_tunnels_s: d.len() as f64 / d_elapsed.as_secs_f64(),
+        d_tunnels_s: per_s(d.len(), d_elapsed),
         d_median_us: us(pct(&d, 0.5)),
         d_p99_us: us(pct(&d, 0.99)),
         a_exchanges: scale.warmup + a.len(),
@@ -411,6 +411,10 @@ fn pct(sorted: &[Duration], p: f64) -> Duration {
 
 fn us(d: Duration) -> f64 {
     d.as_secs_f64() * 1e6
+}
+
+fn per_s(count: usize, elapsed: Duration) -> f64 {
+    count as f64 / elapsed.as_secs_f64()
 }
 
 fn gib_per_s(bytes: usize, elapsed: Duration) -> f64 {
@@ -798,20 +802,20 @@ mod tests {
         );
     }
 
-    fn us(v: &[u64]) -> Vec<Duration> {
+    fn micros(v: &[u64]) -> Vec<Duration> {
         v.iter().map(|&n| Duration::from_micros(n)).collect()
     }
 
     #[test]
     fn pct_of_one_is_that_one() {
-        let v = us(&[7]);
+        let v = micros(&[7]);
         assert_eq!(pct(&v, 0.5), Duration::from_micros(7));
         assert_eq!(pct(&v, 0.99), Duration::from_micros(7));
     }
 
     #[test]
     fn pct_of_a_hundred_takes_the_ceiling_rank() {
-        let v = us(&(1..=100).collect::<Vec<_>>());
+        let v = micros(&(1..=100).collect::<Vec<_>>());
         assert_eq!(pct(&v, 0.5), Duration::from_micros(50));
         assert_eq!(pct(&v, 0.99), Duration::from_micros(99));
         assert_eq!(pct(&v, 1.0), Duration::from_micros(100));
@@ -820,16 +824,29 @@ mod tests {
 
     #[test]
     fn pct_of_a_thousand_matches_the_recorded_runs() {
-        let v = us(&(1..=1000).collect::<Vec<_>>());
+        let v = micros(&(1..=1000).collect::<Vec<_>>());
         assert_eq!(pct(&v, 0.5), Duration::from_micros(500));
         assert_eq!(pct(&v, 0.99), Duration::from_micros(990));
-        let odd = us(&[1, 2, 3]);
+        let odd = micros(&[1, 2, 3]);
         assert_eq!(pct(&odd, 0.5), Duration::from_micros(2));
     }
 
     #[test]
     fn pct_of_nothing_is_zero() {
         assert_eq!(pct(&[], 0.5), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_bulk_write_is_64_kib() {
+        assert_eq!(CHUNK, 65536);
+    }
+
+    #[test]
+    fn microseconds_and_rates() {
+        assert_eq!(super::us(Duration::from_micros(250)), 250.0);
+        assert_eq!(super::us(Duration::from_nanos(1500)), 1.5);
+        assert_eq!(per_s(12800, Duration::from_millis(250)), 51200.0);
+        assert_eq!(per_s(3, Duration::from_secs(2)), 1.5);
     }
 
     #[test]

@@ -162,6 +162,11 @@ mod tests {
         rest
     }
 
+    #[test]
+    fn the_read_buffer_is_64_kib() {
+        assert_eq!(CHUNK, 65536);
+    }
+
     #[tokio::test]
     async fn half_close_answers_after_end_of_stream_then_closes() {
         let (addr, counts) = start(Mode::HalfClose).await;
