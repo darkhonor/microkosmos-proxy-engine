@@ -42,12 +42,12 @@ impl Default for Drain {
 }
 
 impl DrainSignal {
-    /// Whether the drain has started.
+    /// Whether the drain has started; a dropped [`Drain`] counts as started.
     pub fn is_started(&self) -> bool {
-        *self.rx.borrow()
+        *self.rx.borrow() || self.rx.has_changed().is_err()
     }
 
-    /// Resolves once the drain has started, at once if it already has.
+    /// Resolves once the drain has started or been dropped, at once if it already has.
     pub async fn started(&mut self) {
         let _ = self.rx.wait_for(|started| *started).await;
     }
@@ -85,6 +85,16 @@ mod tests {
         let pending = tokio::time::timeout(Duration::from_millis(20), s.started()).await;
         assert!(pending.is_err());
         assert!(!s.is_started());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_drain_counts_as_started() {
+        let drain = Drain::new();
+        let mut s = drain.signal();
+        assert!(!s.is_started());
+        drop(drain);
+        s.started().await;
+        assert!(s.is_started());
     }
 
     #[tokio::test]

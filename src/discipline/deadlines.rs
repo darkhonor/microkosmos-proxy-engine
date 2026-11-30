@@ -24,6 +24,7 @@ pub enum Expiry {
 pub struct Deadlines {
     idle: Duration,
     stall: Duration,
+    far: Instant,
     idle_at: Instant,
     lifetime_at: Instant,
     drain_at: Option<Instant>,
@@ -31,7 +32,7 @@ pub struct Deadlines {
     stall_down: Option<Instant>,
 }
 
-/// The earliest deadline a timer should wake at, never at or before `now`, so a fire with nothing expired cannot spin.
+/// `deadline`, or at least 1 ms ahead of `now` if it is not later, so a fire with nothing expired cannot spin.
 pub fn rearm_at(deadline: Instant, now: Instant) -> Instant {
     deadline.max(now + Duration::from_millis(1))
 }
@@ -39,15 +40,26 @@ pub fn rearm_at(deadline: Instant, now: Instant) -> Instant {
 impl Deadlines {
     /// Starts the idle and lifetime clocks at `start`.
     pub fn new(start: Instant, idle: Duration, stall: Duration, lifetime: Duration) -> Self {
-        Self {
+        let far = start
+            .checked_add(Duration::from_secs(100 * 365 * 24 * 3600))
+            .unwrap_or(start);
+        let mut d = Self {
             idle,
             stall,
-            idle_at: start + idle,
-            lifetime_at: start + lifetime,
+            far,
+            idle_at: far,
+            lifetime_at: far,
             drain_at: None,
             stall_up: None,
             stall_down: None,
-        }
+        };
+        d.idle_at = d.after(start, idle);
+        d.lifetime_at = d.after(start, lifetime);
+        d
+    }
+
+    fn after(&self, now: Instant, d: Duration) -> Instant {
+        now.checked_add(d).unwrap_or(self.far)
     }
 
     fn stall_slot(&mut self, dir: Direction) -> &mut Option<Instant> {
@@ -59,20 +71,20 @@ impl Deadlines {
 
     /// A payload byte moved: resets the idle clock.
     pub fn progressed(&mut self, now: Instant) {
-        self.idle_at = now + self.idle;
+        self.idle_at = self.after(now, self.idle);
     }
 
     /// `dir` holds bytes not yet written: starts its stall clock if it is stopped.
     pub fn waiting(&mut self, dir: Direction, now: Instant) {
-        let stall = self.stall;
-        self.stall_slot(dir).get_or_insert(now + stall);
+        let at = self.after(now, self.stall);
+        self.stall_slot(dir).get_or_insert(at);
     }
 
     /// A write in `dir` made progress: restarts its stall clock if running, and resets idle.
     pub fn wrote(&mut self, dir: Direction, now: Instant) {
-        let stall = self.stall;
+        let restarted = self.after(now, self.stall);
         if let Some(at) = self.stall_slot(dir) {
-            *at = now + stall;
+            *at = restarted;
         }
         self.progressed(now);
     }
@@ -285,6 +297,20 @@ mod tests {
         assert_eq!(d.expired(now), Some(Expiry::Drain));
         let d = Deadlines::new(t0, secs(5), secs(5), secs(50));
         assert_eq!(d.expired(now), Some(Expiry::Idle));
+    }
+
+    #[test]
+    fn huge_durations_do_not_panic() {
+        let t0 = Instant::now();
+        let mut d = Deadlines::new(t0, Duration::MAX, Duration::MAX, Duration::MAX);
+        d.progressed(t0 + secs(1));
+        d.waiting(Direction::Up, t0 + secs(1));
+        d.wrote(Direction::Up, t0 + secs(2));
+        d.drain_by(t0 + secs(3));
+        assert_eq!(d.expired(t0 + secs(2)), None);
+        assert_eq!(d.next(), t0 + secs(3));
+        d.drained(Direction::Up);
+        assert_eq!(d.expired(t0 + secs(2)), None);
     }
 
     #[test]
