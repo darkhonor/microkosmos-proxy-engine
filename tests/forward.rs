@@ -1454,3 +1454,24 @@ async fn a_client_attribution_header_never_reaches_an_origin() {
         assert!(headers_named(&seen, "x-invocation").is_empty(), "{seen}");
     }
 }
+
+#[tokio::test]
+async fn a_request_at_the_header_count_maximum_is_forwarded() {
+    let (o, mut rx) = recording_origin(OK_HELLO).await;
+    let mut opts = opts_for(ScriptedPolicy::new(vec![admit("t1")]));
+    opts.bounds.head_max_count = 6_548;
+    opts.bounds.head_max_bytes = 1 << 20;
+    let h = harness(opts).await;
+    let p = o.port();
+    let mut req = format!("GET http://origin.test:{p}/ HTTP/1.1\r\nHost: origin.test\r\n");
+    for i in 0..6_547 {
+        req.push_str(&format!("x-{i}: v\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut s = send(h.addr, req.as_bytes()).await;
+    let (head, body) = response_with_body(&mut s).await;
+    assert_eq!(status(&head), 200, "{head}");
+    assert_eq!(body, b"hello");
+    let (seen, _) = received(&mut rx).await;
+    assert_eq!(headers_named(&seen, "x-6546"), vec!["v"]);
+}
