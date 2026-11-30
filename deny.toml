@@ -21,6 +21,7 @@ deny = [
 [licenses]
 allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Unicode-3.0"]
 confidence-threshold = 0.9
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [sources]
 unknown-registry = "deny"
