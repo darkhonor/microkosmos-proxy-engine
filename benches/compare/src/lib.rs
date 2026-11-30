@@ -31,6 +31,7 @@
 //! - Each case runs under one watchdog ([`load::Scale::case_timeout`]) armed around the whole
 //!   case, outside its clock; no operation has its own timeout.
 
+pub mod cli;
 pub mod engine;
 #[cfg(test)]
 mod fakes;
