@@ -10,9 +10,9 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 # The engine relies on hyper 1.11 behaviour: http1::Builder::max_headers and header_read_timeout (with a timer),
 # Error::is_timeout/is_parse_too_large, and the 431/414/400 head-phase responses, all verified against 1.11.0.
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 hyper = { version = "1.11", default-features = false, features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http = "1"
