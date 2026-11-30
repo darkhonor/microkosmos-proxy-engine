@@ -1,6 +1,6 @@
 //! Request-target classification and host canonicalisation.
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use http::header::UPGRADE;
 use http::{HeaderMap, Method, StatusCode, Uri};
@@ -87,19 +87,37 @@ fn parse_port(raw: &str) -> Option<u16> {
 }
 
 pub(crate) fn canonical_host(raw: &str) -> Option<String> {
-    let host = match raw.strip_prefix('[') {
-        Some(rest) => {
-            let inner = rest.strip_suffix(']')?;
-            inner.parse::<Ipv6Addr>().ok()?;
-            inner
-        }
-        None if raw.contains([':', '[', ']']) => return None,
-        None => raw.strip_suffix('.').unwrap_or(raw),
-    };
-    if host.is_empty() {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let inner = rest.strip_suffix(']')?;
+        inner.parse::<Ipv6Addr>().ok()?;
+        return Some(inner.to_ascii_lowercase());
+    }
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.len() > 253 {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    let mut last = "";
+    for label in name.split('.') {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if label.is_empty() || label.len() > 63 || !label.bytes().all(allowed) {
+            return None;
+        }
+        last = label;
+    }
+    if is_numeric(last) && name.parse::<Ipv4Addr>().is_err() {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+fn is_numeric(label: &str) -> bool {
+    let hex = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"));
+    match hex {
+        Some(digits) => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 /// Parses `bytes` as a request head and classifies it; panics if a classified target breaks an invariant.
@@ -130,7 +148,12 @@ pub fn fuzz_classify(bytes: &[u8]) {
         classify(&method, &uri, &map, &[Method::TRACE])
     {
         assert!(port != 0);
-        assert_eq!(canonical_host(&host).as_deref(), Some(host.as_str()));
+        let spelled = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        assert_eq!(canonical_host(&spelled).as_deref(), Some(host.as_str()));
     }
 }
 
@@ -173,6 +196,9 @@ mod tests {
             b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
             b"GET http://[::1]:8080/ HTTP/1.1\r\nUpgrade: x\r\n\r\n",
             b"CONNECT a:0 HTTP/1.1\r\n\r\n",
+            b"CONNECT [::1]:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT a..b:443 HTTP/1.1\r\n\r\n",
+            b"GET http://[2001:db8::1]/ HTTP/1.1\r\n\r\n",
             b"\xff\xfe\r\n\r\n",
         ] {
             fuzz_classify(input);
@@ -189,10 +215,63 @@ mod tests {
             canonical_host("example.com.").as_deref(),
             Some("example.com")
         );
+        assert_eq!(canonical_host("example.com.."), None);
         assert_eq!(
-            canonical_host("example.com..").as_deref(),
-            Some("example.com.")
+            canonical_host("A-b_c.Example9.com").as_deref(),
+            Some("a-b_c.example9.com")
         );
+        assert_eq!(canonical_host("localhost").as_deref(), Some("localhost"));
+        assert_eq!(canonical_host("1.2.3.4.").as_deref(), Some("1.2.3.4"));
+        assert_eq!(
+            canonical_host("123.example").as_deref(),
+            Some("123.example")
+        );
+        assert_eq!(
+            canonical_host("example.0xg").as_deref(),
+            Some("example.0xg")
+        );
+        let label = "a".repeat(63);
+        assert_eq!(canonical_host(&label).as_deref(), Some(label.as_str()));
+        let name = [label.as_str(); 4].join(".");
+        assert_eq!(name.len(), 255);
+        let longest = &name[..253];
+        assert_eq!(canonical_host(longest).as_deref(), Some(longest));
+        assert_eq!(
+            canonical_host(&format!("{longest}.")).as_deref(),
+            Some(longest)
+        );
+        for raw in [
+            "a..b",
+            ".a",
+            "..",
+            "a.b..",
+            "127.1",
+            "0x7f.1",
+            "2130706433",
+            "0177.0.0.1",
+            "1.2.3.256",
+            "example.123",
+            "example.0X1f",
+            "example.0x",
+            "a%2eb",
+            "a!b",
+            "a$b",
+            "a&b",
+            "a'b",
+            "a(b",
+            "a*b",
+            "a+b",
+            "a,b",
+            "a;b",
+            "a=b",
+            "a b",
+            "a/b",
+            "\u{e9}t\u{e9}",
+        ] {
+            assert_eq!(canonical_host(raw), None, "{raw:?}");
+        }
+        assert_eq!(canonical_host(&"a".repeat(64)), None);
+        assert_eq!(canonical_host(&name[..254]), None);
         assert_eq!(canonical_host("[::1]").as_deref(), Some("::1"));
         assert_eq!(
             canonical_host("[2001:DB8::1]").as_deref(),
