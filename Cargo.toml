@@ -9,6 +9,10 @@ description = "An HTTP/1.1 forward-proxy engine with injected policy, resolution
 readme = "README.md"
 publish = false
 
+[workspace]
+members = [".", "fuzz"]
+default-members = ["."]
+
 [dependencies]
 # 1.47: task::coop::poll_proceed, the newest tokio API the engine uses, first shipped in 1.47.0.
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
@@ -27,8 +31,9 @@ bytes = "1.2.1"
 socket2 = "0.6"
 # 1: Zeroizing, the only zeroize API the engine uses, present since 1.0.0.
 zeroize = "1"
-# 0.22: 0.x minors break API; the code is written against 0.22's Engine API (decode_slice, encode_slice).
-base64 = "0.22"
+# 0.23: 0.x minors break API; the code uses the Engine API (decode_slice, encode_slice) on the scalar
+# general_purpose engine. Default features off: they include simd-unsafe, SIMD engines the engine never calls.
+base64 = { version = "0.23", default-features = false }
 # 0.2.172: the errno constants that mark an accept error transient, at the oldest libc tokio 1.47 accepts.
 libc = "0.2.172"
 # 1.9: Response::new over a caller-sized header array bounds the chained reply head; 1.9 is hyper 1.11's own floor.

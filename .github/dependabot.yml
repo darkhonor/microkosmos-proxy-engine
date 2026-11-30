@@ -4,9 +4,7 @@ version: 2
 
 updates:
   - package-ecosystem: cargo
-    directories:
-      - /
-      - /fuzz
+    directory: /
     schedule:
       interval: weekly
     cooldown:

@@ -37,7 +37,7 @@ File an issue with a summary, the use case, and a proposed approach. Say which c
 
 ## Development setup
 
-The engine is a single Rust crate. The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml), and [`rustup`](https://rustup.rs/) installs it on first build. The fuzz targets live in [`fuzz/`](fuzz/), a separate crate with its own lockfile and its own [`fuzz/deny.toml`](fuzz/deny.toml). CI only compiles them; run them with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), which needs a nightly toolchain: `cargo +nightly fuzz run classify` (or `rewrite`).
+The repository is one Cargo workspace with one `Cargo.lock`: the engine at the root (the default member, so a bare `cargo` command acts on it alone) and the fuzz targets in [`fuzz/`](fuzz/). The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml), and [`rustup`](https://rustup.rs/) installs it on first build. CI only compiles the fuzz targets; run them with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), which needs a nightly toolchain: `cargo +nightly fuzz run classify` (or `rewrite`).
 
 The tools the gates need are installed by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/mutants.yml`](.github/workflows/mutants.yml), at the versions pinned there. Install the same versions locally: `cargo-deny`, `cargo-llvm-cov` (with the `llvm-tools` component), and `cargo-mutants`. The interop tests drive real `curl` and `git`; they skip a tool that is missing, unless `INTEROP_REQUIRE=1` is set, as it is in CI.
 
@@ -55,9 +55,8 @@ Run what CI runs. *"CI will run it"* is not a substitute: a CI failure is someth
 cargo fmt --all --check
 cargo clippy --locked --all-targets --features fuzzing -- -D warnings
 INTEROP_REQUIRE=1 cargo test --locked
-cargo deny --locked check
-cargo deny --manifest-path fuzz/Cargo.toml --locked check --config fuzz/deny.toml
-cargo check --locked --manifest-path fuzz/Cargo.toml
+cargo deny --locked --workspace check
+cargo check --locked -p microkosmos-proxy-engine-fuzz
 cargo llvm-cov --locked --fail-under-lines 90
 ```
 
