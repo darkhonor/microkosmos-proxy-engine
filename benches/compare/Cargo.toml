@@ -1,0 +1,25 @@
+[package]
+name = "microkosmos-proxy-engine-compare"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+description = "Out-of-process CONNECT benchmark harness: a sink origin, the engine as its own process, and a load generator."
+publish = false
+
+[dependencies]
+microkosmos-proxy-engine = { path = "../.." }
+# 1.47: the engine's own tokio floor; a lower one would not resolve beside it.
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+# 1.1: the engine's own http floor; HeaderValue::from_static builds the bench Hop's Via value.
+http = "1.1"
+
+[workspace]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
