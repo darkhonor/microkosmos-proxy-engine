@@ -28,7 +28,7 @@ socket2 = "0.6"
 # 1: Zeroizing, the only zeroize API the engine uses, present since 1.0.0.
 zeroize = "1"
 # 0.22: 0.x minors break API; the code is written against 0.22's Engine API (decode_slice, encode_slice).
-base64 = "0.22"
+base64 = "0.23"
 # 0.2.172: the errno constants that mark an accept error transient, at the oldest libc tokio 1.47 accepts.
 libc = "0.2.172"
 # 1.9: Response::new over a caller-sized header array bounds the chained reply head; 1.9 is hyper 1.11's own floor.
