@@ -1,0 +1,494 @@
+//! One connection: pre-admission, the head phase, the decision and the tunnel.
+
+use std::convert::Infallible;
+use std::io;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_TYPE, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::ext::ReasonPhrase;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+use super::connect;
+use super::target::{classify, Classified};
+use super::ConnCtx;
+use crate::discipline::Slot;
+use crate::event::{CloseReason, Direction, EventKind, RouteKind, Stage};
+use crate::revocation::Revocation;
+use crate::seams::{decode_basic, Admission, Decision, ProxyRequest, RequestKind, Route};
+use crate::tunnel::{self, CopyBounds};
+
+const PEER_REFUSAL: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+type Body = Full<Bytes>;
+
+struct ConnState {
+    ctx: ConnCtx,
+    challenges: AtomicU32,
+    tunnel: Mutex<Option<Pending>>,
+}
+
+struct Pending {
+    upgrade: OnUpgrade,
+    upstream: TcpStream,
+    revocation: Revocation,
+    _slot: Slot,
+}
+
+pub(crate) async fn run<S>(
+    stream: S,
+    ctx: ConnCtx,
+    http: http1::Builder,
+    lingering: Arc<AtomicUsize>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    ctx.progress.reached(Stage::PeerCapacity);
+    let Some(_peer_slot) = ctx.seams.capacity.admit_peer(&ctx.peer) else {
+        refuse_peer(stream, &ctx, &lingering).await;
+        return;
+    };
+    ctx.progress.reached(Stage::Head);
+    let state = Arc::new(ConnState {
+        ctx: ctx.clone(),
+        challenges: AtomicU32::new(0),
+        tunnel: Mutex::new(None),
+    });
+    let svc_state = Arc::clone(&state);
+    let svc = service_fn(move |req| {
+        let state = Arc::clone(&svc_state);
+        async move { Ok::<_, Infallible>(handle(req, &state).await) }
+    });
+    let mut conn = pin!(http
+        .serve_connection(TokioIo::new(stream), svc)
+        .with_upgrades());
+    let mut drain = ctx.drain.clone();
+    let ended = tokio::select! {
+        ended = conn.as_mut() => ended,
+        _ = drain.started() => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    let pending = state
+        .tunnel
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match (pending, ended) {
+        (Some(pending), _) => relay::<S>(pending, &ctx).await,
+        (None, Err(e)) => {
+            if let Some((status, reason)) = head_refusal(&e, ctx.progress.has_headed()) {
+                ctx.record(EventKind::Refused {
+                    stage: Stage::Head,
+                    status,
+                    reason: reason.into(),
+                });
+            }
+        }
+        (None, Ok(())) => {}
+    }
+}
+
+fn head_refusal(e: &hyper::Error, headed: bool) -> Option<(Option<StatusCode>, &'static str)> {
+    if e.is_parse_too_large() {
+        Some((None, "head too large"))
+    } else if e.is_parse() {
+        Some((Some(StatusCode::BAD_REQUEST), "unparsable head"))
+    } else if e.is_timeout() && !headed {
+        Some((None, "head timed out"))
+    } else {
+        None
+    }
+}
+
+struct LingerGuard(Arc<AtomicUsize>);
+
+impl Drop for LingerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn start_lingering(count: &Arc<AtomicUsize>, max: usize) -> Option<LingerGuard> {
+    count
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| LingerGuard(Arc::clone(count)))
+}
+
+async fn refuse_peer<S>(mut stream: S, ctx: &ConnCtx, lingering: &Arc<AtomicUsize>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    ctx.record(EventKind::Refused {
+        stage: Stage::PeerCapacity,
+        status: Some(StatusCode::SERVICE_UNAVAILABLE),
+        reason: "peer over capacity".into(),
+    });
+    let b = ctx.config.bounds();
+    let sent = timeout(b.linger, async {
+        stream.write_all(PEER_REFUSAL).await?;
+        stream.shutdown().await
+    })
+    .await;
+    if !matches!(sent, Ok(Ok(()))) {
+        return;
+    }
+    let Some(_lingering) = start_lingering(lingering, b.lingering) else {
+        return;
+    };
+    let _ = timeout(b.linger, discard(&mut stream, b.head_max_bytes)).await;
+}
+
+async fn discard<S: AsyncRead + Unpin>(stream: &mut S, max: usize) {
+    let mut buf = [0u8; 4096];
+    let mut seen = 0;
+    while seen < max {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => seen += n,
+        }
+    }
+}
+
+fn response(status: StatusCode, body: Bytes) -> Response<Body> {
+    let mut resp = Response::new(Full::new(body));
+    *resp.status_mut() = status;
+    resp
+}
+
+fn refuse(ctx: &ConnCtx, stage: Stage, status: StatusCode, reason: &str) -> Response<Body> {
+    ctx.record(EventKind::Refused {
+        stage,
+        status: Some(status),
+        reason: reason.to_owned(),
+    });
+    let mut resp = response(status, Bytes::copy_from_slice(reason.as_bytes()));
+    let h = resp.headers_mut();
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    h.insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
+fn clamp(status: StatusCode) -> StatusCode {
+    if status.is_client_error() || status.is_server_error() {
+        status
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
+fn challenge_value(realm: &str) -> Option<HeaderValue> {
+    if realm.chars().any(char::is_control) {
+        return None;
+    }
+    let escaped = realm.replace('\\', "\\\\").replace('"', "\\\"");
+    HeaderValue::from_str(&format!("Basic realm=\"{escaped}\"")).ok()
+}
+
+async fn handle(req: Request<Incoming>, state: &ConnState) -> Response<Body> {
+    let ctx = &state.ctx;
+    ctx.progress.headed();
+    let classified = classify(
+        req.method(),
+        req.uri(),
+        req.headers(),
+        ctx.config.refused_methods(),
+    );
+    match classified {
+        Err((status, stage, reason)) => refuse(ctx, stage, status, reason),
+        Ok(Classified::Forward { host, port, .. }) => {
+            ctx.progress.set_target(&host, port);
+            refuse(
+                ctx,
+                Stage::Method,
+                StatusCode::NOT_IMPLEMENTED,
+                "forwarding is not supported",
+            )
+        }
+        Ok(Classified::Tunnel { host, port }) => {
+            ctx.progress.set_target(&host, port);
+            tunnel(req, host, port, state).await
+        }
+    }
+}
+
+async fn tunnel(
+    mut req: Request<Incoming>,
+    host: String,
+    port: u16,
+    state: &ConnState,
+) -> Response<Body> {
+    let ctx = &state.ctx;
+    let b = ctx.config.bounds();
+    let credential = req
+        .headers()
+        .get(PROXY_AUTHORIZATION)
+        .and_then(|v| decode_basic(v.as_bytes()));
+    let proxy_req = ProxyRequest {
+        kind: RequestKind::Tunnel,
+        host,
+        port,
+        method: Method::CONNECT,
+        uri: None,
+        peer: ctx.peer.clone(),
+        credential,
+    };
+    ctx.progress.reached(Stage::Policy);
+    let decided = timeout(b.decide, ctx.seams.policy.decide(&proxy_req)).await;
+    let ProxyRequest { host, .. } = proxy_req;
+    let Ok(decision) = decided else {
+        return refuse(
+            ctx,
+            Stage::Policy,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "policy decision timed out",
+        );
+    };
+    match decision {
+        Decision::Challenge { realm } => challenge(state, &realm),
+        Decision::Refuse { status, reason } => refuse(ctx, Stage::Policy, clamp(status), &reason),
+        Decision::Admit(admission) => {
+            let upgrade = hyper::upgrade::on(&mut req);
+            admitted(state, &host, port, admission, upgrade).await
+        }
+    }
+}
+
+fn challenge(state: &ConnState, realm: &str) -> Response<Body> {
+    let ctx = &state.ctx;
+    let Some(value) = challenge_value(realm) else {
+        return refuse(
+            ctx,
+            Stage::Policy,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid realm",
+        );
+    };
+    let sent = state.challenges.fetch_add(1, Ordering::SeqCst);
+    ctx.record(EventKind::Challenged);
+    let mut resp = response(StatusCode::PROXY_AUTHENTICATION_REQUIRED, Bytes::new());
+    resp.headers_mut().insert(PROXY_AUTHENTICATE, value);
+    if sent >= ctx.config.bounds().challenges {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+async fn admitted(
+    state: &ConnState,
+    host: &str,
+    port: u16,
+    admission: Admission,
+    upgrade: OnUpgrade,
+) -> Response<Body> {
+    let ctx = &state.ctx;
+    let Admission {
+        ticket,
+        capacity_key,
+        revocation,
+        route,
+    } = admission;
+    ctx.progress.set_ticket(ticket.clone());
+    ctx.progress.reached(Stage::Capacity);
+    let Some(slot) = ctx.seams.capacity.admit(&capacity_key) else {
+        return refuse(
+            ctx,
+            Stage::Capacity,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "over capacity",
+        );
+    };
+    if let Route::Chain(_) = route {
+        return refuse(
+            ctx,
+            Stage::Chain,
+            StatusCode::BAD_GATEWAY,
+            "chained routes are not supported",
+        );
+    }
+    let upstream = match connect::direct(host, port, &ticket, ctx).await {
+        Ok(upstream) => upstream,
+        Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),
+    };
+    ctx.progress.open();
+    ctx.record(EventKind::Opened {
+        kind: RequestKind::Tunnel,
+        route: RouteKind::Direct,
+    });
+    *state.tunnel.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
+        upgrade,
+        upstream,
+        revocation,
+        _slot: slot,
+    });
+    let mut resp = response(StatusCode::OK, Bytes::new());
+    resp.extensions_mut()
+        .insert(ReasonPhrase::from_static(b"Connection established"));
+    resp
+}
+
+async fn relay<S>(pending: Pending, ctx: &ConnCtx)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Pending {
+        upgrade,
+        upstream,
+        revocation,
+        _slot,
+    } = pending;
+    let parts = match upgrade.await {
+        Ok(upgraded) => upgraded.downcast::<TokioIo<S>>().ok(),
+        Err(_) => None,
+    };
+    let Some(parts) = parts else {
+        if let Some(kind) = ctx.progress.close(0, 0, CloseReason::PeerClosed) {
+            ctx.record(kind);
+        }
+        return;
+    };
+    let b = ctx.config.bounds();
+    let bounds = CopyBounds {
+        idle: b.idle,
+        stall: b.stall,
+        lifetime: b.lifetime,
+        drain: b.drain,
+        buffer: b.copy_buffer,
+    };
+    let client = Counted {
+        inner: parts.io.into_inner(),
+        ctx,
+        dir: Direction::Down,
+    };
+    let upstream = Counted {
+        inner: upstream,
+        ctx,
+        dir: Direction::Up,
+    };
+    let out = tunnel::copy(
+        client,
+        upstream,
+        parts.read_buf,
+        &bounds,
+        revocation,
+        ctx.drain.clone(),
+    )
+    .await;
+    if let Some(kind) = ctx.progress.close(out.bytes_up, out.bytes_down, out.reason) {
+        ctx.record(kind);
+    }
+}
+
+/// Counts bytes written through it into the connection's progress.
+struct Counted<'a, S> {
+    inner: S,
+    ctx: &'a ConnCtx,
+    dir: Direction,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = polled {
+            self.ctx.progress.moved(self.dir, n);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_outside_4xx_and_5xx_become_500() {
+        for (given, sent) in [
+            (100, 500),
+            (101, 500),
+            (200, 500),
+            (204, 500),
+            (302, 500),
+            (399, 500),
+            (400, 400),
+            (407, 407),
+            (499, 499),
+            (500, 500),
+            (503, 503),
+            (599, 599),
+        ] {
+            let given = StatusCode::from_u16(given).unwrap();
+            assert_eq!(clamp(given).as_u16(), sent, "{given}");
+        }
+    }
+
+    #[test]
+    fn realms_are_quoted_and_escaped() {
+        assert_eq!(challenge_value("plain").unwrap(), "Basic realm=\"plain\"");
+        assert_eq!(
+            challenge_value(r#"a"b\c"#).unwrap(),
+            r#"Basic realm="a\"b\\c""#
+        );
+        assert_eq!(challenge_value("").unwrap(), "Basic realm=\"\"");
+        assert_eq!(
+            challenge_value("ünï").unwrap().as_bytes(),
+            "Basic realm=\"ünï\"".as_bytes()
+        );
+        for bad in ["a\rb", "a\nb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{9b}b"] {
+            assert_eq!(challenge_value(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn lingering_is_capped_and_released() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let a = start_lingering(&count, 2).unwrap();
+        let b = start_lingering(&count, 2).unwrap();
+        assert!(start_lingering(&count, 2).is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        drop(a);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let _c = start_lingering(&count, 2).unwrap();
+        drop(b);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}

@@ -1,0 +1,439 @@
+//! The engine: accept, admit, decide, connect and relay.
+
+mod connect;
+mod service;
+pub(crate) mod target;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioTimer;
+use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{sleep, sleep_until, Instant};
+
+use crate::config::EngineConfig;
+use crate::discipline::{Capacity, Drain, DrainSignal};
+use crate::event::{CloseReason, Direction, Event, EventKind, Stage};
+use crate::peer::{Acceptor, Peer};
+use crate::seams::{Audit, Hop, Policy, Resolver, Screen, Ticket};
+
+#[cfg(feature = "fuzzing")]
+pub use target::fuzz_classify;
+
+/// The seams an [`Engine`] calls.
+pub struct Seams {
+    /// Decides each request.
+    pub policy: Arc<dyn Policy>,
+    /// Admits peers and keys.
+    pub capacity: Arc<dyn Capacity>,
+    /// Resolves target names.
+    pub resolver: Arc<dyn Resolver>,
+    /// Screens target addresses.
+    pub screen: Arc<dyn Screen>,
+    /// Records events.
+    pub audit: Arc<dyn Audit>,
+    /// Supplies the headers added to forwarded requests.
+    pub hop: Arc<dyn Hop>,
+}
+
+/// An HTTP/1.1 forward proxy; clones share one engine.
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: Arc<EngineConfig>,
+    seams: Arc<Seams>,
+    http: http1::Builder,
+    drain: Drain,
+    lingering: Arc<AtomicUsize>,
+}
+
+/// What one connection task shares with the supervisor and its service.
+#[derive(Clone)]
+pub(crate) struct ConnCtx {
+    pub peer: Peer,
+    pub config: Arc<EngineConfig>,
+    pub seams: Arc<Seams>,
+    pub drain: DrainSignal,
+    pub progress: Arc<ConnProgress>,
+}
+
+/// How far a connection got, read by the supervisor if its task panics or is aborted.
+#[derive(Default)]
+pub(crate) struct ConnProgress {
+    headed: AtomicBool,
+    opened: AtomicBool,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    labels: Mutex<Labels>,
+}
+
+#[derive(Default)]
+struct Labels {
+    stage: Option<Stage>,
+    ticket: Option<Ticket>,
+    target: Option<(String, u16)>,
+    opened_at: Option<Instant>,
+}
+
+impl ConnProgress {
+    fn labels(&self) -> MutexGuard<'_, Labels> {
+        self.labels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn reached(&self, stage: Stage) {
+        self.labels().stage = Some(stage);
+    }
+
+    pub(crate) fn set_target(&self, host: &str, port: u16) {
+        self.labels().target = Some((host.to_owned(), port));
+    }
+
+    pub(crate) fn set_ticket(&self, ticket: Ticket) {
+        self.labels().ticket = Some(ticket);
+    }
+
+    /// A request head arrived: the labels of an earlier request on the connection no longer apply.
+    pub(crate) fn headed(&self) {
+        self.headed.store(true, Ordering::SeqCst);
+        let mut l = self.labels();
+        l.ticket = None;
+        l.target = None;
+    }
+
+    pub(crate) fn has_headed(&self) -> bool {
+        self.headed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn open(&self) {
+        self.bytes_up.store(0, Ordering::SeqCst);
+        self.bytes_down.store(0, Ordering::SeqCst);
+        self.labels().opened_at = Some(Instant::now());
+        self.opened.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn moved(&self, dir: Direction, n: usize) {
+        let counter = match dir {
+            Direction::Up => &self.bytes_up,
+            Direction::Down => &self.bytes_down,
+        };
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Ends the open relay; `None` if none was open.
+    pub(crate) fn close(&self, up: u64, down: u64, reason: CloseReason) -> Option<EventKind> {
+        if !self.opened.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let duration = self
+            .labels()
+            .opened_at
+            .map_or(Duration::ZERO, |at| at.elapsed());
+        Some(EventKind::Closed {
+            bytes_up: up,
+            bytes_down: down,
+            duration,
+            reason,
+        })
+    }
+
+    fn close_counted(&self, reason: CloseReason) -> Option<EventKind> {
+        let up = self.bytes_up.load(Ordering::SeqCst);
+        let down = self.bytes_down.load(Ordering::SeqCst);
+        self.close(up, down, reason)
+    }
+
+    fn stage(&self) -> Stage {
+        self.labels().stage.unwrap_or(Stage::PeerCapacity)
+    }
+}
+
+impl ConnCtx {
+    pub(crate) fn record(&self, kind: EventKind) {
+        let (ticket, target) = {
+            let l = self.progress.labels();
+            (l.ticket.clone(), l.target.clone())
+        };
+        self.seams.audit.record(Event {
+            at: SystemTime::now(),
+            ticket,
+            peer: Some(self.peer.clone()),
+            target,
+            kind,
+        });
+    }
+
+    fn abnormal(&self, err: &JoinError) -> Option<EventKind> {
+        if err.is_panic() {
+            self.progress
+                .close_counted(CloseReason::Panicked)
+                .or_else(|| {
+                    Some(EventKind::Refused {
+                        stage: self.progress.stage(),
+                        status: None,
+                        reason: "panicked".into(),
+                    })
+                })
+        } else {
+            self.progress.close_counted(CloseReason::Shutdown)
+        }
+    }
+}
+
+const PAUSE_MIN: Duration = Duration::from_millis(1);
+const PAUSE_MAX: Duration = Duration::from_secs(1);
+
+fn next_pause(pause: Duration) -> Duration {
+    (pause * 2).min(PAUSE_MAX)
+}
+
+fn is_transient(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
+    ) || matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+type ConnFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+impl Engine {
+    /// Builds an engine; nothing listens until [`Engine::serve`].
+    pub fn new(config: EngineConfig, seams: Seams) -> Engine {
+        let b = config.bounds();
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(b.head_read)
+            .max_buf_size(b.head_max_bytes)
+            .max_headers(b.head_max_count)
+            .keep_alive(true);
+        Engine {
+            inner: Arc::new(Inner {
+                config: Arc::new(config),
+                seams: Arc::new(seams),
+                http,
+                drain: Drain::new(),
+                lingering: Arc::new(AtomicUsize::new(0)),
+            }),
+        }
+    }
+
+    /// Starts the drain: `serve` stops accepting, gives live connections the drain bound, then aborts them.
+    pub fn shutdown(&self) {
+        self.inner.drain.start();
+    }
+
+    /// Refused connections lingering now.
+    pub fn lingering(&self) -> usize {
+        self.inner.lingering.load(Ordering::SeqCst)
+    }
+
+    /// Serves `acceptor` until [`Engine::shutdown`], then returns once every connection has ended.
+    ///
+    /// A listener error that is not transient is returned at once; live connections then run on under the supervisor.
+    pub async fn serve<A: Acceptor>(&self, mut acceptor: A) -> io::Result<()> {
+        let inner = &self.inner;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let supervisor = tokio::spawn(supervise(
+            rx,
+            inner.drain.signal(),
+            inner.config.bounds().drain,
+        ));
+        let mut drain = inner.drain.signal();
+        let mut pause = PAUSE_MIN;
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = drain.started() => break,
+                accepted = acceptor.accept() => accepted,
+            };
+            match accepted {
+                Ok((stream, peer)) => {
+                    pause = PAUSE_MIN;
+                    let ctx = ConnCtx {
+                        peer,
+                        config: Arc::clone(&inner.config),
+                        seams: Arc::clone(&inner.seams),
+                        drain: inner.drain.signal(),
+                        progress: Arc::new(ConnProgress::default()),
+                    };
+                    let conn: ConnFuture = Box::pin(service::run(
+                        stream,
+                        ctx.clone(),
+                        inner.http.clone(),
+                        Arc::clone(&inner.lingering),
+                    ));
+                    let _ = tx.send((conn, ctx));
+                }
+                Err(e) if is_transient(&e) => {
+                    inner.seams.audit.record(Event {
+                        at: SystemTime::now(),
+                        ticket: None,
+                        peer: None,
+                        target: None,
+                        kind: EventKind::AcceptFailed { kind: e.kind() },
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = drain.started() => break,
+                        _ = sleep(pause) => {}
+                    }
+                    pause = next_pause(pause);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        drop(acceptor);
+        drop(tx);
+        let _ = supervisor.await;
+        Ok(())
+    }
+}
+
+async fn supervise(
+    mut rx: mpsc::UnboundedReceiver<(ConnFuture, ConnCtx)>,
+    mut drain: DrainSignal,
+    grace: Duration,
+) {
+    let mut tasks = JoinSet::new();
+    let mut watched = HashMap::new();
+    let mut receiving = true;
+    let mut armed = false;
+    let mut aborted = false;
+    let mut abort_at = pin!(sleep_until(Instant::now()));
+    while receiving || !tasks.is_empty() {
+        tokio::select! {
+            msg = rx.recv(), if receiving => match msg {
+                Some((conn, ctx)) if !aborted => {
+                    let id = tasks.spawn(conn).id();
+                    watched.insert(id, ctx);
+                }
+                Some(_) => {}
+                None => receiving = false,
+            },
+            Some(joined) = tasks.join_next_with_id() => {
+                let (id, err) = match joined {
+                    Ok((id, ())) => (id, None),
+                    Err(e) => (e.id(), Some(e)),
+                };
+                let ctx = watched.remove(&id);
+                if let (Some(ctx), Some(err)) = (ctx, err) {
+                    if let Some(kind) = ctx.abnormal(&err) {
+                        ctx.record(kind);
+                    }
+                }
+            }
+            _ = drain.started(), if !armed => {
+                armed = true;
+                let now = Instant::now();
+                abort_at.as_mut().reset(now.checked_add(grace).unwrap_or(now));
+            }
+            _ = abort_at.as_mut(), if armed && !aborted => {
+                aborted = true;
+                tasks.abort_all();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_accept_errors_are_classified_on_this_platform() {
+        for kind in [
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert!(is_transient(&io::Error::from(kind)), "{kind:?}");
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(
+                is_transient(&io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+            assert!(
+                !is_transient(&io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+        assert!(!is_transient(&io::Error::from(io::ErrorKind::InvalidInput)));
+    }
+
+    #[test]
+    fn the_pause_doubles_to_one_second() {
+        assert_eq!(next_pause(PAUSE_MIN), Duration::from_millis(2));
+        assert_eq!(
+            next_pause(Duration::from_millis(400)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(next_pause(Duration::from_millis(800)), PAUSE_MAX);
+        assert_eq!(next_pause(PAUSE_MAX), PAUSE_MAX);
+        let mut p = PAUSE_MIN;
+        for _ in 0..20 {
+            p = next_pause(p);
+        }
+        assert_eq!(p, PAUSE_MAX);
+    }
+
+    #[test]
+    fn progress_closes_once_with_its_counts() {
+        let p = ConnProgress::default();
+        assert_eq!(p.close(1, 2, CloseReason::Done), None);
+        p.open();
+        p.moved(Direction::Up, 3);
+        p.moved(Direction::Down, 4);
+        p.moved(Direction::Up, 5);
+        let Some(EventKind::Closed {
+            bytes_up,
+            bytes_down,
+            reason,
+            ..
+        }) = p.close_counted(CloseReason::Shutdown)
+        else {
+            panic!("not closed")
+        };
+        assert_eq!(
+            (bytes_up, bytes_down, reason),
+            (8, 4, CloseReason::Shutdown)
+        );
+        assert_eq!(p.close_counted(CloseReason::Shutdown), None);
+        p.open();
+        let Some(EventKind::Closed { bytes_up, .. }) = p.close_counted(CloseReason::Done) else {
+            panic!("not closed")
+        };
+        assert_eq!(bytes_up, 0);
+    }
+
+    #[test]
+    fn stage_defaults_to_peer_capacity() {
+        let p = ConnProgress::default();
+        assert_eq!(p.stage(), Stage::PeerCapacity);
+        p.reached(Stage::Policy);
+        assert_eq!(p.stage(), Stage::Policy);
+        assert!(!p.has_headed());
+        p.set_target("h", 1);
+        p.set_ticket(Ticket::new("t"));
+        p.headed();
+        assert!(p.has_headed());
+        let l = p.labels();
+        assert_eq!((l.target.clone(), l.ticket.clone()), (None, None));
+    }
+}

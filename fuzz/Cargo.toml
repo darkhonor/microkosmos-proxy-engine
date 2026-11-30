@@ -1,0 +1,22 @@
+[package]
+name = "microkosmos-proxy-engine-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+microkosmos-proxy-engine = { path = "..", features = ["fuzzing"] }
+
+[workspace]
+
+[[bin]]
+name = "classify"
+path = "fuzz_targets/classify.rs"
+test = false
+doc = false
+bench = false

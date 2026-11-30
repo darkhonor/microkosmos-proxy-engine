@@ -82,7 +82,6 @@ pub struct ProxyCredential {
 }
 
 /// Parses a `Proxy-Authorization` value; anything but well-formed Basic is `None`.
-#[allow(dead_code)]
 pub(crate) fn decode_basic(value: &[u8]) -> Option<ProxyCredential> {
     let scheme = value.get(..5)?;
     if !scheme.eq_ignore_ascii_case(b"basic") {
