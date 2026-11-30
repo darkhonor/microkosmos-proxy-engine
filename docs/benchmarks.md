@@ -48,43 +48,26 @@ The same exchanges, run out of process so that other proxies can be measured und
 | Squid | 5.5 (`squid-5.5-27.el9_9.1`, the AppStream package), `workers 4`, started as root and dropping to `squid` |
 | Limits | `ulimit -n 65536` for every process; `net.ipv4.tcp_tw_reuse = 2` (the default: reuse on loopback) |
 
-NGINX configuration (the module needs `proxy_buffers` alongside `proxy_buffer_size`):
+The configurations are [`benches/compare/nginx.conf`](../benches/compare/nginx.conf) and [`benches/compare/squid.conf`](../benches/compare/squid.conf). The NGINX module needs `proxy_buffers` alongside `proxy_buffer_size`. `nginx.conf` also sets `pid` and `error_log` to paths under the `-p` prefix, so that it runs unprivileged from any directory; neither is on the measured path.
 
-```nginx
-worker_processes auto;
-worker_rlimit_nofile 65536;
-events { worker_connections 8192; }
-http {
-  access_log off;
-  server {
-    listen 127.0.0.1:3129 reuseport;
-    proxy_connect;
-    proxy_connect_allow all;
-    proxy_connect_connect_timeout 10s;
-    proxy_connect_read_timeout 300s;
-    proxy_connect_send_timeout 300s;
-    proxy_buffer_size 16k;
-    proxy_buffers 8 16k;
-  }
-}
-```
+NGINX was built from source:
 
-Squid configuration:
-
-```
-http_port 127.0.0.1:3130
-http_access allow all
-cache deny all
-cache_mem 0
-access_log none
-max_filedescriptors 65536
-workers 4
-read_timeout 300 seconds
+```bash
+curl -O https://nginx.org/download/nginx-1.26.3.tar.gz
+curl -O https://nginx.org/download/nginx-1.26.3.tar.gz.asc
+gpg --verify nginx-1.26.3.tar.gz.asc nginx-1.26.3.tar.gz   # keys: https://nginx.org/en/pgp_keys.html
+tar xzf nginx-1.26.3.tar.gz
+git clone https://github.com/chobits/ngx_http_proxy_connect_module.git
+git -C ngx_http_proxy_connect_module checkout 4f0b6c2      # v0.0.7
+cd nginx-1.26.3
+patch -p1 < ../ngx_http_proxy_connect_module/patch/proxy_connect_rewrite_102101.patch
+./configure --with-threads --without-http_rewrite_module --add-module=../ngx_http_proxy_connect_module
+make
 ```
 
 ### Method
 
-A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink and the load generator are small tokio programs; `TCP_NODELAY` is set on every client socket.
+A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`benches/compare`](../benches/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on.
 
 - (a) 200 warm-up tunnels, then 1,000 sequential tunnels, each moving one byte to the sink and one byte back. Median and p99 of the whole exchange, `CONNECT` included.
 - (b) One tunnel moving 1 GiB to the sink.
@@ -92,6 +75,14 @@ A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits f
 - (d) 64 concurrent workers, each running 200 one-byte exchanges as in (a): tunnels per second, with the median and p99 of each exchange.
 
 **Framed, not half-closed.** `benches/connect.rs` ends each exchange by half-closing: the client shuts down its sending side, and the sink answers once it reads end-of-stream. NGINX and Squid both close the whole tunnel when the client half-closes, before the sink's answer comes back, so that exchange cannot complete through them. These runs therefore frame it: the client sends an 8-byte length, then the payload, and the sink answers once it has read that many bytes. Nobody half-closes. The direct and engine figures below use the same framed exchange.
+
+To repeat the runs:
+
+```bash
+NGINX=/path/to/nginx-1.26.3/objs/nginx SQUID=1 benches/compare/run.sh
+```
+
+`run.sh` raises the open-file limit to 65,536, builds the binaries, starts the sinks, the engine, NGINX (when `NGINX` names its binary) and Squid (when `SQUID=1`, through `sudo -n`), probes each proxy once with a half-close run, then runs `ROUNDS` (default 2) framed rounds of direct, engine, NGINX and Squid, 60 seconds apart.
 
 Each proxy ran alone, with 60 seconds between runs so that `TIME_WAIT` sockets drained. The direct, engine and NGINX runs alternated over two rounds; Squid's two rounds ran afterwards, because its first attempt ran unprivileged and its workers could not create their coordination sockets under `/run/squid`.
 
