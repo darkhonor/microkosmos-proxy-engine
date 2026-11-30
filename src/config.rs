@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::Credential;
 
-/// Every time and size limit the engine enforces; the host supplies all of them.
+/// Every time and size limit the engine enforces; the host supplies all of them, each duration nonzero and at most
+/// 100 years.
 #[derive(Clone, Debug)]
 pub struct Bounds {
     /// Time allowed to read a request head.
@@ -77,6 +78,11 @@ pub enum ConfigError {
         /// The value supplied.
         got: usize,
     },
+    /// The named duration exceeded 100 years, past which deadline arithmetic can overflow.
+    TooLarge {
+        /// The bound's field name.
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -86,6 +92,7 @@ impl fmt::Display for ConfigError {
             ConfigError::HeadMaxTooSmall { min, got } => {
                 write!(f, "head_max_bytes {got} is below the minimum {min}")
             }
+            ConfigError::TooLarge { field } => write!(f, "bound {field} exceeds 100 years"),
         }
     }
 }
@@ -93,6 +100,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 const HEAD_MAX_MIN: usize = 8192;
+const DURATION_MAX: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 impl EngineConfig {
     /// Validates `bounds` and builds the configuration.
@@ -123,6 +131,9 @@ impl EngineConfig {
         for (field, d) in durations {
             if d.is_zero() {
                 return Err(ConfigError::Zero { field });
+            }
+            if d > DURATION_MAX {
+                return Err(ConfigError::TooLarge { field });
             }
         }
         for (field, n) in sizes {
@@ -224,6 +235,61 @@ mod tests {
     }
 
     #[test]
+    fn each_duration_above_a_century_is_refused_by_name() {
+        let century = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+        let fields = [
+            "head_read",
+            "decide",
+            "resolve",
+            "connect",
+            "chain",
+            "upstream_head",
+            "idle",
+            "stall",
+            "lifetime",
+            "drain",
+            "linger",
+        ];
+        for field in fields {
+            for (d, refused) in [
+                (Duration::MAX, true),
+                (century + Duration::from_nanos(1), true),
+                (century, false),
+            ] {
+                let mut b = bounds();
+                *duration(&mut b, field) = d;
+                let built = build(b);
+                if refused {
+                    assert_eq!(
+                        built.unwrap_err(),
+                        ConfigError::TooLarge { field },
+                        "{field}"
+                    );
+                } else {
+                    assert!(built.is_ok(), "{field}");
+                }
+            }
+        }
+    }
+
+    fn duration<'a>(b: &'a mut Bounds, field: &str) -> &'a mut Duration {
+        match field {
+            "head_read" => &mut b.head_read,
+            "decide" => &mut b.decide,
+            "resolve" => &mut b.resolve,
+            "connect" => &mut b.connect,
+            "chain" => &mut b.chain,
+            "upstream_head" => &mut b.upstream_head,
+            "idle" => &mut b.idle,
+            "stall" => &mut b.stall,
+            "lifetime" => &mut b.lifetime,
+            "drain" => &mut b.drain,
+            "linger" => &mut b.linger,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
     fn challenges_zero_builds() {
         let mut b = bounds();
         b.challenges = 0;
@@ -266,6 +332,10 @@ mod tests {
         assert_eq!(
             ConfigError::HeadMaxTooSmall { min: 8192, got: 1 }.to_string(),
             "head_max_bytes 1 is below the minimum 8192"
+        );
+        assert_eq!(
+            ConfigError::TooLarge { field: "idle" }.to_string(),
+            "bound idle exceeds 100 years"
         );
     }
 }
