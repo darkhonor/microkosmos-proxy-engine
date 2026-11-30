@@ -14,8 +14,6 @@ tokio = { version = "1.47", default-features = false, features = ["rt-multi-thre
 # 1.1: the engine's own http floor; HeaderValue::from_static builds the bench Hop's Via value.
 http = "1.1"
 
-[workspace]
-
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "forbid"
