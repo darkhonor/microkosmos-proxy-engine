@@ -25,6 +25,7 @@ http-body-util = "0.1"
 bytes = "1.2.1"
 # 0.6: 0.x minors break API; SockRef and TcpKeepalive::with_interval are used as 0.6 spells them.
 socket2 = "0.6"
+# 1: Zeroizing, the only zeroize API the engine uses, present since 1.0.0.
 zeroize = "1"
 # 0.22: 0.x minors break API; the code is written against 0.22's Engine API (decode_slice, encode_slice).
 base64 = "0.22"
