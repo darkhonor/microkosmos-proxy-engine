@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The out-of-process comparison in docs/benchmarks.md.
 #
-#   [NGINX=/path/to/nginx] [SQUID=1] [ROUNDS=2] [PAUSE=60] tools/compare/run.sh
+#   [NGINX_BIN=/path/to/nginx] [SQUID=1] [ROUNDS=2] [PAUSE=60] tools/compare/run.sh
 #
-# Always measures direct and the engine; NGINX when NGINX names a binary built with
+# Always measures direct and the engine; NGINX when NGINX_BIN names a binary built with
 # ngx_http_proxy_connect_module; Squid when SQUID=1 (started with sudo -n, so it never prompts).
 # SQUID_PID names Squid's pid file (default /run/squid.pid, the EL9 package's).
 set -uo pipefail
@@ -22,7 +22,9 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/target}"
 bin="$CARGO_TARGET_DIR/release"
 rounds="${ROUNDS:-2}"
 pause="${PAUSE:-60}"
-nginx="${NGINX:-}"
+nginx="${NGINX_BIN:-}"
+# nginx reads NGINX as inherited listening sockets during a binary upgrade.
+unset NGINX
 squid="${SQUID:-}"
 squid_conf="$here/squid.conf"
 squid_pidfile="${SQUID_PID:-/run/squid.pid}"
@@ -57,13 +59,13 @@ cleanup() {
     kill "$child" 2>/dev/null
   fi
   if [[ -n "$nginx_started" ]]; then
-    "$nginx" -p "$work/" -c "$here/nginx.conf" -s stop
+    timeout 30 "$nginx" -p "$work/" -c "$here/nginx.conf" -s stop
     if [[ -n "$nginx_pid" ]] && ! gone_within "$nginx_pid" 30; then
       echo "run.sh: nginx ($nginx_pid) still running after 30 s" >&2
     fi
   fi
   if [[ -n "$squid_started" ]]; then
-    sudo -n squid -k shutdown -f "$squid_conf"
+    timeout 30 sudo -n squid -k shutdown -f "$squid_conf"
     if [[ -z "$squid_pid" ]]; then
       echo "run.sh: no squid pid from $squid_pidfile; not waiting for it to stop" >&2
     elif ! gone_within "$squid_pid" 60; then
@@ -126,12 +128,13 @@ targets=(direct engine)
 
 if [[ -n "$nginx" ]]; then
   mkdir -p "$work/logs"
-  "$nginx" -p "$work/" -c "$here/nginx.conf" || exit 1
+  # Both daemons must detach; one that stays in the foreground fails the run here instead of hanging it.
+  timeout 30 "$nginx" -p "$work/" -c "$here/nginx.conf" || { echo "run.sh: nginx did not start and detach within 30 s" >&2; exit 1; }
   nginx_started=1
   targets+=(nginx)
 fi
 if [[ "$squid" == 1 ]]; then
-  sudo -n squid -f "$squid_conf" || exit 1
+  timeout 30 sudo -n squid -f "$squid_conf" || { echo "run.sh: squid did not start and detach within 30 s" >&2; exit 1; }
   squid_started=1
   targets+=(squid)
 fi

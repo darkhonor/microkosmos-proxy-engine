@@ -67,7 +67,7 @@ make
 
 ### Method
 
-A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`tools/compare`](../tools/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on. Each case runs under one watchdog, armed once around the whole case with the case's clock started inside it; in (a) and (b), whose measured work runs on the watchdog's own task, its timer is polled each time a measured operation waits. Three changes from the build that recorded the figures below reach a clock: that watchdog; the removal of a read of the `XB_FRAMED` environment variable from inside every timed exchange; and a 16 KiB cap on the `CONNECT` reply head, one length comparison per byte of the reply.
+A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`tools/compare`](../tools/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process. The figures below were recorded with their predecessor, a build of the same code outside the repository; the shipped binaries were then compared with it on the same host, three alternating runs each against a repeat of the predecessor, and no figure moved consistently in one direction across repeated comparisons; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on. Each case runs under one watchdog, armed once around the whole case with the case's clock started inside it; in (a) and (b), whose measured work runs on the watchdog's own task, its timer is polled each time a measured operation waits. Three changes from the build that recorded the figures below reach a clock: that watchdog; the removal of a read of the `XB_FRAMED` environment variable from inside every timed exchange; and a 16 KiB cap on the `CONNECT` reply head, one length comparison per byte of the reply.
 
 - (a) 200 warm-up tunnels, then 1,000 sequential tunnels, each moving one byte to the sink and one byte back. Median and p99 of the whole exchange, `CONNECT` included.
 - (b) One tunnel moving 1 GiB to the sink.
@@ -79,7 +79,7 @@ A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits f
 To repeat the runs:
 
 ```bash
-NGINX=/path/to/nginx-1.26.3/objs/nginx SQUID=1 tools/compare/run.sh
+NGINX_BIN=/path/to/nginx-1.26.3/objs/nginx SQUID=1 tools/compare/run.sh
 ```
 
 `run.sh` raises the open-file limit to 65,536, builds the binaries, starts the sinks, the engine, NGINX (when `NGINX` names its binary) and Squid (when `SQUID=1`, through `sudo -n`), probes each proxy once with a half-close run, then runs `ROUNDS` (default 2) framed rounds of direct, engine, NGINX and Squid, 60 seconds apart.
