@@ -10,7 +10,7 @@ readme = "README.md"
 publish = false
 
 [workspace]
-members = [".", "fuzz"]
+members = [".", "fuzz", "tools/compare"]
 default-members = ["."]
 
 [dependencies]

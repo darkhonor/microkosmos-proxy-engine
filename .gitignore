@@ -3,4 +3,4 @@
 /fuzz/corpus
 /fuzz/artifacts
 /mutants.out*
-/benches/compare/target
+/tools/compare/target

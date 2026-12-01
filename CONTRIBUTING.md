@@ -37,7 +37,7 @@ File an issue with a summary, the use case, and a proposed approach. Say which c
 
 ## Development setup
 
-The repository is one Cargo workspace with one `Cargo.lock`: the engine at the root (the default member, so a bare `cargo` command acts on it alone) and the fuzz targets in [`fuzz/`](fuzz/). The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml), and [`rustup`](https://rustup.rs/) installs it on first build. CI only compiles the fuzz targets; run them with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), which needs a nightly toolchain: `cargo +nightly fuzz run classify` (or `rewrite`).
+The repository is one Cargo workspace with one `Cargo.lock`: the engine at the root (the default member, so a bare `cargo` command acts on it alone) the fuzz targets in [`fuzz/`](fuzz/), and the out-of-process benchmark harness in [`tools/compare/`](tools/compare/). The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml), and [`rustup`](https://rustup.rs/) installs it on first build. CI only compiles the fuzz targets; run them with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz), which needs a nightly toolchain: `cargo +nightly fuzz run classify` (or `rewrite`).
 
 The tools the gates need are installed by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/mutants.yml`](.github/workflows/mutants.yml), at the versions pinned there. Install the same versions locally: `cargo-deny`, `cargo-llvm-cov` (with the `llvm-tools` component), and `cargo-mutants`. The interop tests drive real `curl` and `git`; they skip a tool that is missing, unless `INTEROP_REQUIRE=1` is set, as it is in CI.
 
@@ -58,6 +58,9 @@ INTEROP_REQUIRE=1 cargo test --locked
 cargo deny --locked --workspace check
 cargo check --locked -p microkosmos-proxy-engine-fuzz
 cargo llvm-cov --locked --fail-under-lines 90
+cargo clippy --locked -p microkosmos-proxy-engine-compare --all-targets -- -D warnings
+cargo llvm-cov --locked -p microkosmos-proxy-engine-compare --fail-under-lines 90
+shellcheck --severity=warning tools/compare/run.sh
 ```
 
 Mutation testing runs on the lines you changed; commit first, because the diff is taken against the merge base and leaves out uncommitted work:
@@ -65,11 +68,12 @@ Mutation testing runs on the lines you changed; commit first, because the diff i
 ```bash
 git diff origin/main...HEAD > /tmp/change.diff
 cargo mutants --features fuzzing --in-diff /tmp/change.diff
+cargo mutants -p microkosmos-proxy-engine-compare --in-diff /tmp/change.diff   # when tools/compare changed
 ```
 
 Every mutant it reports as missed is either killed by a new test or argued as equivalent in the PR. The `mutants` workflow runs the whole crate on demand.
 
-Performance-sensitive changes (the copy loop, the head reader, admission) re-run `cargo bench --bench connect` and report the numbers next to the ones in [`docs/benchmarks.md`](docs/benchmarks.md). Raise the open-file limit first (`ulimit -n 8192`): the benchmark holds 256 tunnels in one process, about four descriptors each, and a default soft limit of 1,024 (measured on Rocky Linux 9) makes the engine's upstream connects fail with `502`.
+Performance-sensitive changes (the copy loop, the head reader, admission) re-run `cargo bench --bench connect` and report the numbers next to the ones in [`docs/benchmarks.md`](docs/benchmarks.md); a change that should move the comparison with NGINX and Squid re-runs `tools/compare/run.sh` as that file describes. Raise the open-file limit first (`ulimit -n 8192`): the benchmark holds 256 tunnels in one process, about four descriptors each, and a default soft limit of 1,024 (measured on Rocky Linux 9) makes the engine's upstream connects fail with `502`.
 
 ## Testing discipline
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The out-of-process comparison in docs/benchmarks.md.
 #
-#   [NGINX=/path/to/nginx] [SQUID=1] [ROUNDS=2] [PAUSE=60] benches/compare/run.sh
+#   [NGINX=/path/to/nginx] [SQUID=1] [ROUNDS=2] [PAUSE=60] tools/compare/run.sh
 #
 # Always measures direct and the engine; NGINX when NGINX names a binary built with
 # ngx_http_proxy_connect_module; Squid when SQUID=1 (started with sudo -n, so it never prompts).

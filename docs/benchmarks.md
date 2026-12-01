@@ -48,7 +48,7 @@ The same exchanges, run out of process so that other proxies can be measured und
 | Squid | 5.5 (`squid-5.5-27.el9_9.1`, the AppStream package), `workers 4`, started as root and dropping to `squid` |
 | Limits | `ulimit -n 65536` for every process; `net.ipv4.tcp_tw_reuse = 2` (the default: reuse on loopback) |
 
-The configurations are [`benches/compare/nginx.conf`](../benches/compare/nginx.conf) and [`benches/compare/squid.conf`](../benches/compare/squid.conf). The NGINX module needs `proxy_buffers` alongside `proxy_buffer_size`. `nginx.conf` also sets `pid` and `error_log` to paths under the `-p` prefix, so that it runs unprivileged from any directory; neither is on the measured path.
+The configurations are [`tools/compare/nginx.conf`](../tools/compare/nginx.conf) and [`tools/compare/squid.conf`](../tools/compare/squid.conf). The NGINX module needs `proxy_buffers` alongside `proxy_buffer_size`. `nginx.conf` also sets `pid` and `error_log` to paths under the `-p` prefix, so that it runs unprivileged from any directory; neither is on the measured path.
 
 NGINX was built from source:
 
@@ -67,7 +67,7 @@ make
 
 ### Method
 
-A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`benches/compare`](../benches/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on.
+A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`tools/compare`](../tools/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on.
 
 - (a) 200 warm-up tunnels, then 1,000 sequential tunnels, each moving one byte to the sink and one byte back. Median and p99 of the whole exchange, `CONNECT` included.
 - (b) One tunnel moving 1 GiB to the sink.
@@ -79,7 +79,7 @@ A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits f
 To repeat the runs:
 
 ```bash
-NGINX=/path/to/nginx-1.26.3/objs/nginx SQUID=1 benches/compare/run.sh
+NGINX=/path/to/nginx-1.26.3/objs/nginx SQUID=1 tools/compare/run.sh
 ```
 
 `run.sh` raises the open-file limit to 65,536, builds the binaries, starts the sinks, the engine, NGINX (when `NGINX` names its binary) and Squid (when `SQUID=1`, through `sudo -n`), probes each proxy once with a half-close run, then runs `ROUNDS` (default 2) framed rounds of direct, engine, NGINX and Squid, 60 seconds apart.
