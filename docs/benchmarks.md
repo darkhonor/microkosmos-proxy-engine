@@ -82,7 +82,7 @@ To repeat the runs:
 NGINX_BIN=/path/to/nginx-1.26.3/objs/nginx SQUID=1 tools/compare/run.sh
 ```
 
-`run.sh` raises the open-file limit to 65,536, builds the binaries, starts the sinks, the engine, NGINX (when `NGINX` names its binary) and Squid (when `SQUID=1`, through `sudo -n`), probes each proxy once with a half-close run, then runs `ROUNDS` (default 2) framed rounds of direct, engine, NGINX and Squid, 60 seconds apart.
+`run.sh` raises the open-file limit to 65,536, builds the binaries, starts the sinks, the engine, NGINX (when `NGINX_BIN` names its binary) and Squid (when `SQUID=1`, through `sudo -n`), probes each proxy once with a half-close run, then runs `ROUNDS` (default 2) framed rounds of direct, engine, NGINX and Squid, 60 seconds apart.
 
 Each proxy ran alone, with 60 seconds between runs so that `TIME_WAIT` sockets drained. The direct, engine and NGINX runs alternated over two rounds; Squid's two rounds ran afterwards, because its first attempt ran unprivileged and its workers could not create their coordination sockets under `/run/squid`.
 
