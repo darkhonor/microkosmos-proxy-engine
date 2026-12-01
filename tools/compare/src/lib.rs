@@ -28,8 +28,19 @@
 //!   answer. 200 untimed warm-up exchanges precede (a); (d) runs after (c).
 //! - Figures: (b) and (c) are payload GiB over elapsed seconds; (d) is exchanges over one wall
 //!   clock across all workers.
-//! - Each case runs under one watchdog ([`load::Scale::case_timeout`]) armed around the whole
-//!   case, outside its clock; no operation has its own timeout.
+//! - Each case runs under one watchdog ([`load::Scale::case_timeout`]), armed once around the
+//!   whole case; the case's clock starts inside it, and no operation has its own timeout. (a) and
+//!   (b) run on the task that holds the watchdog, so its timer is polled each time a measured
+//!   operation parks; the measured work of (c) and (d) runs in spawned tasks it does not wrap.
+//!
+//! # Changes from the recorded build
+//!
+//! The figures in `docs/benchmarks.md` were recorded with an earlier, standalone build of these
+//! programs. Two differences reach a clock:
+//!
+//! - That build read `XB_FRAMED` from the environment inside every timed exchange (once per
+//!   one-byte exchange, twice per bulk send); the exchange is now an argument, so the lookup is gone.
+//! - That build had no watchdog; the timer poll described above is new in (a) and (b).
 
 pub mod cli;
 pub mod engine;

@@ -1,11 +1,13 @@
-//! Proxies that misbehave the ways the harness must report.
+//! Test doubles: proxies that misbehave the ways the harness must report, and the sink's counter.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::sink::Counter;
 
 async fn listen() -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -124,4 +126,28 @@ pub(crate) async fn stalling_after(n: usize) -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     (addr, closed)
+}
+
+/// Counts what the sink reads and the answers its exchanges wait for.
+#[derive(Clone, Default)]
+pub(crate) struct Counts(Arc<[AtomicU64; 2]>);
+
+impl Counts {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0[0].load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn answers(&self) -> u64 {
+        self.0[1].load(Ordering::SeqCst)
+    }
+}
+
+impl Counter for Counts {
+    fn read(&self, n: usize) {
+        self.0[0].fetch_add(n as u64, Ordering::SeqCst);
+    }
+
+    fn answered(&self) {
+        self.0[1].fetch_add(1, Ordering::SeqCst);
+    }
 }
