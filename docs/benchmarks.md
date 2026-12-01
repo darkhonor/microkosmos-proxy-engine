@@ -67,7 +67,7 @@ make
 
 ### Method
 
-A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`tools/compare`](../tools/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on.
+A load generator opens each connection, sends `CONNECT <sink> HTTP/1.1`, waits for the `200`, then runs one of four cases against a sink origin. The sink, the engine and the load generator are the binaries of [`tools/compare`](../tools/compare/) (`xb-sink`, `xb-engine`, `xb-load`), each its own process; `TCP_NODELAY` is set on every client socket. The crate documentation lists the behaviours the figures depend on. Each case runs under one watchdog, armed once around the whole case with the case's clock started inside it; in (a) and (b), whose measured work runs on the watchdog's own task, its timer is polled each time a measured operation waits. That watchdog, and the removal of a per-exchange read of the `XB_FRAMED` environment variable from inside every timed exchange, are the two changes from the build that recorded the figures below that reach a clock.
 
 - (a) 200 warm-up tunnels, then 1,000 sequential tunnels, each moving one byte to the sink and one byte back. Median and p99 of the whole exchange, `CONNECT` included.
 - (b) One tunnel moving 1 GiB to the sink.

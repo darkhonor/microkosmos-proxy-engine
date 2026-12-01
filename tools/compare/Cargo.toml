@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 microkosmos-proxy-engine = { path = "../.." }
-# 1.47: the engine's own tokio floor; a lower one would not resolve beside it.
+# 1.47: kept at the engine's floor so the harness never builds against a tokio the engine does not support.
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 # 1.1: the engine's own http floor; HeaderValue::from_static builds the bench Hop's Via value.
 http = "1.1"
