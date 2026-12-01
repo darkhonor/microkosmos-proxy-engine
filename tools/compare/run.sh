@@ -5,6 +5,7 @@
 #
 # Always measures direct and the engine; NGINX when NGINX names a binary built with
 # ngx_http_proxy_connect_module; Squid when SQUID=1 (started with sudo -n, so it never prompts).
+# SQUID_PID names Squid's pid file (default /run/squid.pid, the EL9 package's).
 set -uo pipefail
 
 if ((BASH_VERSINFO[0] < 4)); then
@@ -24,34 +25,56 @@ pause="${PAUSE:-60}"
 nginx="${NGINX:-}"
 squid="${SQUID:-}"
 squid_conf="$here/squid.conf"
+squid_pidfile="${SQUID_PID:-/run/squid.pid}"
 halfclose_sink=127.0.0.1:9000
 framed_sink=127.0.0.1:9001
 declare -A proxy=([engine]=127.0.0.1:3128 [nginx]=127.0.0.1:3129 [squid]=127.0.0.1:3130)
 
+declare -A names=()
 pids=()
-tmp=""
+child=""
+work=""
+nginx_pid=""
 nginx_started=""
+squid_pid=""
 squid_started=""
 
+listening() {
+  (exec 3<>"/dev/tcp/127.0.0.1/${1##*:}") 2>/dev/null
+}
+
+gone_within() {
+  local pid=$1 seconds=$2
+  for _ in $(seq 1 "$seconds"); do
+    ps -p "$pid" >/dev/null || return 0
+    sleep 1
+  done
+  ! ps -p "$pid" >/dev/null
+}
+
 cleanup() {
+  if [[ -n "$child" ]]; then
+    kill "$child" 2>/dev/null
+  fi
   if [[ -n "$nginx_started" ]]; then
-    "$nginx" -p "$tmp/" -c "$here/nginx.conf" -s stop
+    "$nginx" -p "$work/" -c "$here/nginx.conf" -s stop
+    if [[ -n "$nginx_pid" ]] && ! gone_within "$nginx_pid" 30; then
+      echo "run.sh: nginx ($nginx_pid) still running after 30 s" >&2
+    fi
   fi
   if [[ -n "$squid_started" ]]; then
     sudo -n squid -k shutdown -f "$squid_conf"
-    for _ in $(seq 1 60); do
-      pgrep -x squid >/dev/null || break
-      sleep 1
-    done
-    if pgrep -x squid >/dev/null; then
-      echo "run.sh: squid still running after 60 s" >&2
+    if [[ -z "$squid_pid" ]]; then
+      echo "run.sh: no squid pid from $squid_pidfile; not waiting for it to stop" >&2
+    elif ! gone_within "$squid_pid" 60; then
+      echo "run.sh: squid ($squid_pid) still running after 60 s" >&2
     fi
   fi
   if ((${#pids[@]} > 0)); then
     kill "${pids[@]}" 2>/dev/null
   fi
-  if [[ -n "$tmp" ]]; then
-    rm -rf "$tmp"
+  if [[ -n "$work" ]]; then
+    rm -rf "$work"
   fi
 }
 trap cleanup EXIT
@@ -59,9 +82,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 wait_for() {
-  local port=${1##*:}
   for _ in $(seq 1 60); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    if listening "$1"; then
       return 0
     fi
     sleep 0.5
@@ -70,20 +92,41 @@ wait_for() {
   return 1
 }
 
+# Runs a command in the background and waits for it, so a signal reaches the trap at once.
+in_background() {
+  "$@" &
+  child=$!
+  wait "$child"
+  local status=$?
+  child=""
+  return "$status"
+}
+
+for port in "$halfclose_sink" "$framed_sink" "${proxy[@]}"; do
+  if listening "$port"; then
+    echo "run.sh: $port already accepts connections; stop whatever holds it" >&2
+    exit 1
+  fi
+done
+
+work=$(mktemp -d)
+
 cargo build --release --locked --manifest-path "$here/Cargo.toml" --bins || exit 1
 
 "$bin/xb-sink" "$halfclose_sink" halfclose &
 pids+=($!)
+names[$!]="xb-sink $halfclose_sink"
 "$bin/xb-sink" "$framed_sink" framed &
 pids+=($!)
+names[$!]="xb-sink $framed_sink"
 "$bin/xb-engine" "${proxy[engine]}" &
 pids+=($!)
+names[$!]="xb-engine ${proxy[engine]}"
 targets=(direct engine)
 
 if [[ -n "$nginx" ]]; then
-  tmp=$(mktemp -d)
-  mkdir -p "$tmp/logs"
-  "$nginx" -p "$tmp/" -c "$here/nginx.conf" || exit 1
+  mkdir -p "$work/logs"
+  "$nginx" -p "$work/" -c "$here/nginx.conf" || exit 1
   nginx_started=1
   targets+=(nginx)
 fi
@@ -100,11 +143,23 @@ for target in "${targets[@]}"; do
     wait_for "${proxy[$target]}" || exit 1
   fi
 done
+for pid in "${pids[@]}"; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "run.sh: ${names[$pid]} (pid $pid) exited" >&2
+    exit 1
+  fi
+done
+if [[ -n "$nginx_started" && -r "$work/nginx.pid" ]]; then
+  nginx_pid=$(<"$work/nginx.pid")
+fi
+if [[ -n "$squid_started" && -r "$squid_pidfile" ]]; then
+  squid_pid=$(<"$squid_pidfile")
+fi
 
 ran=""
 between() {
   if [[ -n "$ran" ]]; then
-    sleep "$pause"
+    in_background sleep "$pause"
   fi
   ran=1
 }
@@ -112,11 +167,13 @@ between() {
 for target in "${targets[@]}"; do
   [[ "$target" == direct ]] && continue
   between
-  if out=$("$bin/xb-load" "$halfclose_sink" "${proxy[$target]}" 2>&1); then
-    echo "HALFCLOSE $target ok: ${out%%$'\n'*}"
+  if in_background "$bin/xb-load" "$halfclose_sink" "${proxy[$target]}" >"$work/probe" 2>&1; then
+    verdict=ok
   else
-    echo "HALFCLOSE $target failed: ${out%%$'\n'*}"
+    verdict=failed
   fi
+  first=$(head -n 1 "$work/probe")
+  echo "HALFCLOSE $target $verdict: $first"
 done
 
 status=0
@@ -125,9 +182,9 @@ for ((round = 1; round <= rounds; round++)); do
     between
     echo "ROUND $round $target"
     if [[ "$target" == direct ]]; then
-      "$bin/xb-load" --framed "$framed_sink" || status=1
+      in_background "$bin/xb-load" --framed "$framed_sink" || status=1
     else
-      "$bin/xb-load" --framed "$framed_sink" "${proxy[$target]}" || status=1
+      in_background "$bin/xb-load" --framed "$framed_sink" "${proxy[$target]}" || status=1
     fi
   done
 done
