@@ -151,3 +151,17 @@ impl Counter for Counts {
         self.0[1].fetch_add(1, Ordering::SeqCst);
     }
 }
+
+/// Answers every `CONNECT` with `reply`, then holds the connection open.
+pub(crate) async fn replying(reply: Vec<u8>) -> SocketAddr {
+    let (listener, addr) = listen().await;
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut client, _)) = listener.accept().await {
+            read_head(&mut client).await;
+            let _ = client.write_all(&reply).await;
+            held.push(client);
+        }
+    });
+    addr
+}

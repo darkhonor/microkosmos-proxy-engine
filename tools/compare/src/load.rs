@@ -15,6 +15,9 @@ use tokio::task::JoinHandle;
 const MIB: usize = 1024 * 1024;
 const GIB: f64 = 1024.0 * MIB as f64;
 const CHUNK: usize = 64 * 1024;
+const MAX_COUNT: usize = 1 << 20;
+const MAX_BYTES: usize = 1 << 40;
+const MAX_HEAD: usize = 16 * 1024;
 
 /// How each exchange tells the sink it is complete; must match the sink's [`Mode`](crate::sink::Mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +29,9 @@ pub enum Exchange {
 }
 
 /// How much each case does, and how long a case may take before the run fails.
+///
+/// [`run`] refuses a count above 2^20 (`workers × per_worker` included), a byte size above 1 TiB
+/// (`concurrent × each_bytes` included), and more `open_at_once` permits than a semaphore holds.
 #[derive(Clone, Debug)]
 pub struct Scale {
     /// Untimed one-byte exchanges before (a).
@@ -175,10 +181,37 @@ impl Scale {
         if self.case_timeout.is_zero() {
             return Err(invalid("scale: case_timeout must be nonzero".to_owned()));
         }
-        if self.workers.checked_mul(self.per_worker).is_none()
-            || self.concurrent.checked_mul(self.each_bytes).is_none()
-        {
-            return Err(invalid("scale: a case's total overflows".to_owned()));
+        for (name, value, cap) in [
+            ("warmup", self.warmup, MAX_COUNT),
+            ("sequential", self.sequential, MAX_COUNT),
+            ("bulk_bytes", self.bulk_bytes, MAX_BYTES),
+            ("concurrent", self.concurrent, MAX_COUNT),
+            ("each_bytes", self.each_bytes, MAX_BYTES),
+            ("open_at_once", self.open_at_once, Semaphore::MAX_PERMITS),
+            ("workers", self.workers, MAX_COUNT),
+            ("per_worker", self.per_worker, MAX_COUNT),
+        ] {
+            if value > cap {
+                return Err(invalid(format!("scale: {name} must be at most {cap}")));
+            }
+        }
+        for (name, a, b, cap) in [
+            (
+                "workers × per_worker",
+                self.workers,
+                self.per_worker,
+                MAX_COUNT,
+            ),
+            (
+                "concurrent × each_bytes",
+                self.concurrent,
+                self.each_bytes,
+                MAX_BYTES,
+            ),
+        ] {
+            if a.checked_mul(b).is_none_or(|total| total > cap) {
+                return Err(invalid(format!("scale: {name} must be at most {cap}")));
+            }
         }
         Ok(())
     }
@@ -308,6 +341,12 @@ async fn open(t: Target) -> io::Result<TcpStream> {
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_HEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CONNECT reply head reached {MAX_HEAD} bytes without ending"),
+            ));
+        }
         if s.read(&mut b).await.map_err(at("read the CONNECT reply"))? != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

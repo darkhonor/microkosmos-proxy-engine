@@ -13,7 +13,7 @@
 //! - Each program runs under `#[tokio::main]` with the default worker count.
 //! - Every client socket and every socket the sink accepts has `TCP_NODELAY`.
 //! - The `CONNECT` reply is read one byte at a time until `\r\n\r\n`; `HTTP/1.1 200` and
-//!   `HTTP/1.0 200` open the tunnel.
+//!   `HTTP/1.0 200` open the tunnel; a head that reaches 16 KiB without ending is an error.
 //! - A one-byte exchange: framed, the 8-byte length and the payload byte are two writes;
 //!   half-close, the byte is written and the socket shut down. Then one byte is read, and the
 //!   socket is dropped.
@@ -36,11 +36,13 @@
 //! # Changes from the recorded build
 //!
 //! The figures in `docs/benchmarks.md` were recorded with an earlier, standalone build of these
-//! programs. Two differences reach a clock:
+//! programs. Three differences reach a clock:
 //!
 //! - That build read `XB_FRAMED` from the environment inside every timed exchange (once per
 //!   one-byte exchange, twice per bulk send); the exchange is now an argument, so the lookup is gone.
 //! - That build had no watchdog; the timer poll described above is new in (a) and (b).
+//! - That build read a `CONNECT` reply head of any length; a head is now refused at 16 KiB, one
+//!   length comparison per byte read, in every case that opens a tunnel.
 
 pub mod cli;
 pub mod engine;

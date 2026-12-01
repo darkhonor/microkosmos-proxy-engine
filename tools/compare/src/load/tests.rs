@@ -200,14 +200,14 @@ async fn every_case_has_its_own_watchdog() {
     for (scale, case) in [
         (
             Scale {
-                bulk_bytes: 1 << 40,
+                bulk_bytes: 1 << 36,
                 ..small()
             },
             "case (b)",
         ),
         (
             Scale {
-                each_bytes: 1 << 40,
+                each_bytes: 1 << 36,
                 ..small()
             },
             "case (c)",
@@ -429,4 +429,108 @@ fn throughput_is_gib_over_seconds() {
     assert_eq!(gib_per_s(1 << 30, Duration::from_secs(1)), 1.0);
     assert_eq!(gib_per_s(1 << 32, Duration::from_millis(500)), 8.0);
     assert_eq!(gib_per_s(1 << 29, Duration::from_secs(2)), 0.25);
+}
+
+fn head_of(len: usize, ended: bool) -> Vec<u8> {
+    let start = b"HTTP/1.1 200 OK\r\nX: ";
+    let end: &[u8] = if ended { b"\r\n\r\n" } else { b"" };
+    let mut head = start.to_vec();
+    head.resize(len - end.len(), b'a');
+    head.extend_from_slice(end);
+    assert_eq!(head.len(), len);
+    head
+}
+
+async fn open_through(reply: Vec<u8>) -> io::Result<TcpStream> {
+    let (origin, _) = counted_sink(Mode::Framed).await;
+    let proxy = fakes::replying(reply).await;
+    open(Target {
+        origin,
+        proxy: Some(proxy),
+        exchange: Exchange::Framed,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reply_head_of_16_kib_opens_the_tunnel() {
+    open_through(head_of(16 * 1024, true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_head_past_16_kib_is_refused_naming_the_cap() {
+    for head in [head_of(16 * 1024 + 1, true), head_of(64 * 1024, false)] {
+        let e = open_through(head).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("16384"), "{e}");
+    }
+}
+
+fn refused_naming(scale: Scale, field: &str) {
+    let e = scale.check().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{field}");
+    assert!(e.to_string().contains(field), "{field}: {e}");
+}
+
+#[test]
+fn every_sizing_field_is_capped() {
+    type Set = fn(&mut Scale, usize);
+    let fields: [(&str, usize, Set); 8] = [
+        ("warmup", MAX_COUNT, |s, v| s.warmup = v),
+        ("sequential", MAX_COUNT, |s, v| s.sequential = v),
+        ("concurrent", MAX_COUNT, |s, v| s.concurrent = v),
+        ("open_at_once", Semaphore::MAX_PERMITS, |s, v| {
+            s.open_at_once = v
+        }),
+        ("workers", MAX_COUNT, |s, v| s.workers = v),
+        ("per_worker", MAX_COUNT, |s, v| s.per_worker = v),
+        ("bulk_bytes", MAX_BYTES, |s, v| s.bulk_bytes = v),
+        ("each_bytes", MAX_BYTES, |s, v| s.each_bytes = v),
+    ];
+    for (field, cap, set) in fields {
+        let mut at_cap = Scale {
+            concurrent: 1,
+            each_bytes: 1,
+            workers: 1,
+            per_worker: 1,
+            ..small()
+        };
+        set(&mut at_cap, cap);
+        at_cap.check().unwrap();
+        for over in [cap + 1, usize::MAX] {
+            let mut scale = at_cap.clone();
+            set(&mut scale, over);
+            refused_naming(scale, field);
+        }
+    }
+}
+
+#[test]
+fn case_totals_are_capped() {
+    let base = Scale {
+        workers: 1 << 10,
+        per_worker: 1 << 10,
+        ..small()
+    };
+    base.check().unwrap();
+    refused_naming(
+        Scale {
+            per_worker: (1 << 10) + 1,
+            ..base.clone()
+        },
+        "workers × per_worker",
+    );
+    let base = Scale {
+        concurrent: 1 << 10,
+        each_bytes: 1 << 30,
+        ..small()
+    };
+    base.check().unwrap();
+    refused_naming(
+        Scale {
+            each_bytes: (1 << 30) + 1,
+            ..base
+        },
+        "concurrent × each_bytes",
+    );
 }
