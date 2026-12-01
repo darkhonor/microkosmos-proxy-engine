@@ -59,7 +59,7 @@ cargo deny --locked --workspace check
 cargo check --locked -p microkosmos-proxy-engine-fuzz
 cargo llvm-cov --locked --fail-under-lines 90
 cargo clippy --locked -p microkosmos-proxy-engine-compare --all-targets -- -D warnings
-cargo llvm-cov --locked -p microkosmos-proxy-engine-compare --ignore-filename-regex '(fakes|tests)\.rs' --fail-under-lines 90
+cargo llvm-cov --locked -p microkosmos-proxy-engine-compare --ignore-filename-regex '/(fakes|tests)\.rs$' --fail-under-lines 90
 shellcheck --severity=warning tools/compare/run.sh
 ```
 
