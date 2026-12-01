@@ -196,6 +196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "microkosmos-proxy-engine-compare"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "microkosmos-proxy-engine",
+ "tokio",
+]
+
+[[package]]
 name = "microkosmos-proxy-engine-fuzz"
 version = "0.0.0"
 dependencies = [
