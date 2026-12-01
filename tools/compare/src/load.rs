@@ -146,7 +146,7 @@ pub async fn run(
         a_median_us: us(pct(&a, 0.5)),
         a_p99_us: us(pct(&a, 0.99)),
         b_gib_s: gib_per_s(scale.bulk_bytes, b_elapsed),
-        c_gib_s: gib_per_s(scale.concurrent * scale.each_bytes, c_elapsed),
+        c_gib_s: gib_per_s(scale.concurrent_bytes(), c_elapsed),
         d_tunnels_s: per_s(d.len(), d_elapsed),
         d_median_us: us(pct(&d, 0.5)),
         d_p99_us: us(pct(&d, 0.99)),
@@ -154,6 +154,10 @@ pub async fn run(
 }
 
 impl Scale {
+    fn concurrent_bytes(&self) -> usize {
+        self.concurrent * self.each_bytes
+    }
+
     fn check(&self) -> io::Result<()> {
         for (name, value) in [
             ("sequential", self.sequential),

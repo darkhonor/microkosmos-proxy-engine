@@ -50,7 +50,7 @@ fn assert_complete(report: &Report, counts: &Counts, exchange: Exchange, scale: 
     // and exactly the configured payload (plus one length per framed tunnel) arrived.
     let frame = usize::from(exchange == Exchange::Framed) * 8;
     let tunnels = one_byte + 1 + scale.concurrent + workers;
-    let payload = one_byte + scale.bulk_bytes + scale.concurrent * scale.each_bytes + workers;
+    let payload = one_byte + scale.bulk_bytes + scale.concurrent_bytes() + workers;
     assert_eq!(counts.bytes(), (payload + tunnels * frame) as u64);
     assert_eq!(counts.answers(), tunnels as u64);
     for figure in [
@@ -403,6 +403,12 @@ fn pct_of_a_thousand_matches_the_recorded_runs() {
 #[test]
 fn pct_of_nothing_is_zero() {
     assert_eq!(pct(&[], 0.5), Duration::ZERO);
+}
+
+#[test]
+fn case_c_moves_every_tunnel_s_bytes() {
+    assert_eq!(small().concurrent_bytes(), 8 << 20);
+    assert_eq!(Scale::full().concurrent_bytes(), 4 << 30);
 }
 
 #[test]
