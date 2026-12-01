@@ -111,7 +111,7 @@ done
 
 work=$(mktemp -d)
 
-cargo build --release --locked --manifest-path "$here/Cargo.toml" --bins || exit 1
+in_background cargo build --release --locked --manifest-path "$here/Cargo.toml" --bins || exit 1
 
 "$bin/xb-sink" "$halfclose_sink" halfclose &
 pids+=($!)
