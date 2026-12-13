@@ -496,6 +496,8 @@ async fn invalid_realm_is_500() {
         "bell\u{7}",
         "del\u{7f}",
         "c1\u{85}",
+        "ünï",
+        "nbsp\u{a0}",
     ] {
         let h = harness(Opts {
             policy: ScriptedPolicy::new(vec![Decision::Challenge {
