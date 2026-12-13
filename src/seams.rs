@@ -170,7 +170,8 @@ pub enum Decision {
     Admit(Admission),
     /// Ask the client to authenticate.
     Challenge {
-        /// The realm to advertise.
+        /// The realm to advertise. A realm that is not printable ASCII is refused with
+        /// `500` and the audited reason `invalid realm`.
         realm: String,
     },
     /// Refuse the request.

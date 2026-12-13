@@ -731,11 +731,10 @@ mod tests {
             r#"Basic realm="a\"b\\c""#
         );
         assert_eq!(challenge_value("").unwrap(), "Basic realm=\"\"");
-        assert_eq!(
-            challenge_value("ünï").unwrap().as_bytes(),
-            "Basic realm=\"ünï\"".as_bytes()
-        );
-        for bad in ["a\rb", "a\nb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{9b}b"] {
+        assert_eq!(challenge_value("~ !").unwrap(), "Basic realm=\"~ !\"");
+        for bad in [
+            "a\rb", "a\nb", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{9b}b", "ünï", "a\u{a0}b",
+        ] {
             assert_eq!(challenge_value(bad), None, "{bad:?}");
         }
     }
