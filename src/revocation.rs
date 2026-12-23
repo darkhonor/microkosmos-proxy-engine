@@ -1,5 +1,7 @@
 //! A one-shot, fail-closed signal that ends a relay.
 
+use std::future::Future;
+
 use tokio::sync::watch;
 
 /// Why a relay was told to end.
@@ -63,6 +65,18 @@ impl Revocation {
             }
         }
     }
+
+    /// Runs `work` unless the revocation has fired or fires first; it is polled before `work` on every wake.
+    pub(crate) async fn unless_fired<F: Future>(
+        &mut self,
+        work: F,
+    ) -> Result<F::Output, RevokeReason> {
+        tokio::select! {
+            biased;
+            reason = self.fired() => Err(reason),
+            done = work => Ok(done),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +112,42 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(tx);
         assert_eq!(waiter.await.unwrap(), RevokeReason::Revoked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unless_fired_never_starts_work_once_fired() {
+        let (tx, mut rx) = revocation();
+        tx.revoke(RevokeReason::Reclaimed);
+        let mut started = false;
+        let out = rx.unless_fired(async { started = true }).await;
+        assert_eq!(out, Err(RevokeReason::Reclaimed));
+        assert!(!started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unless_fired_cuts_work_short_and_stays_usable() {
+        let (tx, mut rx) = revocation();
+        assert_eq!(rx.unless_fired(async { 7 }).await, Ok(7));
+        let waiting = tokio::spawn(async move {
+            let out = rx
+                .unless_fired(tokio::time::sleep(Duration::from_secs(3600)))
+                .await;
+            (out, rx)
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        tx.revoke(RevokeReason::Revoked);
+        let (out, mut rx) = waiting.await.unwrap();
+        assert_eq!(out, Err(RevokeReason::Revoked));
+        assert_eq!(rx.fired().await, RevokeReason::Revoked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unless_fired_on_never_runs_work() {
+        let out = Revocation::never()
+            .unless_fired(tokio::time::sleep(Duration::from_secs(3600)))
+            .await;
+        assert_eq!(out, Ok(()));
     }
 
     #[tokio::test(start_paused = true)]

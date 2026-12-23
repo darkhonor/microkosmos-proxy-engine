@@ -15,6 +15,7 @@ use super::forward::attribution_name;
 use super::ConnCtx;
 use crate::config::UpstreamProxy;
 use crate::event::Stage;
+use crate::revocation::{Revocation, RevokeReason};
 use crate::seams::{Hop, Route, Ticket};
 use crate::Credential;
 
@@ -30,6 +31,15 @@ fn refusal(status: StatusCode, stage: Stage, reason: impl Into<String>) -> Refus
         stage,
         reason: reason.into(),
     }
+}
+
+/// The refusal for an admission revoked before its relay opened, at the stage it had reached.
+pub(crate) fn revoked(ctx: &ConnCtx, reason: RevokeReason) -> Refusal {
+    let (status, why) = match reason {
+        RevokeReason::Revoked => (StatusCode::FORBIDDEN, "revoked"),
+        RevokeReason::Reclaimed => (StatusCode::SERVICE_UNAVAILABLE, "reclaimed"),
+    };
+    refusal(status, ctx.progress.stage(), why)
 }
 
 /// Whether `target` is the listener itself: its accepted address, loopback or unspecified on its port.
@@ -48,6 +58,7 @@ pub(crate) async fn open<'a>(
     host: &str,
     port: u16,
     ticket: &Ticket,
+    revocation: &mut Revocation,
     ctx: &'a ConnCtx,
 ) -> Result<(TcpStream, Option<&'a UpstreamProxy>), Refusal> {
     let (host, port, screen, proxy) = match route {
@@ -64,7 +75,7 @@ pub(crate) async fn open<'a>(
         }
     };
     let bound = ctx.config.bounds().connect;
-    match timeout(bound, attempt(host, port, screen, ctx)).await {
+    match timeout(bound, attempt(host, port, screen, revocation, ctx)).await {
         Ok(result) => result.map(|stream| (stream, proxy)),
         Err(_) => Err(refusal(
             StatusCode::GATEWAY_TIMEOUT,
@@ -79,6 +90,7 @@ async fn attempt(
     host: &str,
     port: u16,
     screen: Option<&Ticket>,
+    revocation: &mut Revocation,
     ctx: &ConnCtx,
 ) -> Result<TcpStream, Refusal> {
     ctx.progress.reached(Stage::Connect);
@@ -86,16 +98,18 @@ async fn attempt(
         Ok(ip) => vec![ip],
         Err(_) => {
             let bound = ctx.config.bounds().resolve;
-            match timeout(bound, ctx.seams.resolver.resolve(host, port)).await {
-                Ok(Ok(found)) => found,
-                Ok(Err(_)) => {
+            let resolving = async { timeout(bound, ctx.seams.resolver.resolve(host, port)).await };
+            match revocation.unless_fired(resolving).await {
+                Err(r) => return Err(revoked(ctx, r)),
+                Ok(Ok(Ok(found))) => found,
+                Ok(Ok(Err(_))) => {
                     return Err(refusal(
                         StatusCode::BAD_GATEWAY,
                         Stage::Connect,
                         "resolve failed",
                     ))
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     return Err(refusal(
                         StatusCode::GATEWAY_TIMEOUT,
                         Stage::Connect,
@@ -124,7 +138,11 @@ async fn attempt(
         }
         screened_in = true;
         ctx.progress.reached(Stage::Connect);
-        if let Ok(stream) = TcpStream::connect(addr).await {
+        let connected = revocation
+            .unless_fired(TcpStream::connect(addr))
+            .await
+            .map_err(|r| revoked(ctx, r))?;
+        if let Ok(stream) = connected {
             if stream.set_nodelay(true).is_ok() {
                 return Ok(stream);
             }
@@ -216,6 +234,7 @@ pub(crate) async fn chain_tunnel(
     host: &str,
     port: u16,
     ticket: &Ticket,
+    revocation: &mut Revocation,
     ctx: &ConnCtx,
 ) -> Result<Bytes, Refusal> {
     ctx.progress.reached(Stage::Chain);
@@ -234,8 +253,9 @@ pub(crate) async fn chain_tunnel(
         drop(head);
         reply(upstream, b.head_max_bytes, b.head_max_count).await
     };
-    match timeout(b.chain, exchange).await {
-        Ok(result) => result,
+    match timeout(b.chain, revocation.unless_fired(exchange)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(r)) => Err(revoked(ctx, r)),
         Err(_) => Err(refusal(
             StatusCode::GATEWAY_TIMEOUT,
             Stage::Chain,

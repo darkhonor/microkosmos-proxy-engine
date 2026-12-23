@@ -158,7 +158,8 @@ pub struct Admission {
     pub ticket: Ticket,
     /// The capacity key to count under.
     pub capacity_key: CapacityKey,
-    /// Fires when the grant is withdrawn.
+    /// Fires when the grant is withdrawn: before the relay opens, the admission is refused with nothing sent
+    /// upstream; after, the relay closes.
     pub revocation: Revocation,
     /// How to reach the target.
     pub route: Route,
