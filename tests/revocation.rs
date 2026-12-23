@@ -417,6 +417,39 @@ async fn a_forward_revoked_once_opened_writes_nothing_upstream() {
 }
 
 #[tokio::test]
+async fn a_tunnel_revoked_once_opened_relays_none_of_its_early_bytes() {
+    let (origin, seen) = watched().await;
+    let rig = Rig::new(At::Opened, RevokeReason::Revoked, None, Duration::ZERO).await;
+    let early = format!("{}early bytes", tunnel_to(origin.port()));
+    let mut s = send(rig.addr, early.as_bytes()).await;
+    read_to_close(&mut s).await;
+    let events = rig.events().await;
+    let [EventKind::Opened {
+        kind: RequestKind::Tunnel,
+        route: RouteKind::Direct,
+    }, EventKind::Closed {
+        bytes_up: 0,
+        reason: CloseReason::Revoked,
+        ..
+    }] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(seen.bytes_once(1).await, 0);
+}
+
+#[tokio::test]
+async fn a_chained_forward_revoked_after_connecting_sends_the_upstream_proxy_nothing() {
+    let (proxy, seen) = watched().await;
+    let rig = Rig::new(At::Hop, RevokeReason::Revoked, Some(proxy), Duration::ZERO).await;
+    let (head, _) = refused_after(&rig, &forward_to(1)).await;
+    assert_eq!(status(&head), 403, "{head}");
+    let events = rig.events().await;
+    assert_eq!(events, [revoked_at(Stage::Connect, RevokeReason::Revoked)]);
+    assert_eq!(seen.bytes_once(1).await, 0);
+}
+
+#[tokio::test]
 async fn a_chain_revoked_as_it_connects_reaches_no_upstream_proxy() {
     for head in [tunnel_to as fn(u16) -> String, forward_to] {
         let (proxy, seen) = watched().await;

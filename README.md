@@ -64,7 +64,7 @@ NGINX is faster than the engine on every case today.
 - The upstream-proxy leg is plain TCP; an `https://` or Negotiate upstream cannot be chained yet.
 - hyper's head buffer holds a `Proxy-Authorization` value before the engine copies it into a zeroizing `Credential`. On a chained forward the upstream proxy's Basic value is also held, outside any zeroizing buffer, in the `HeaderMap` hyper's client sends.
 - The stall clock resets on any byte moved in a direction, so a one-byte trickle is bounded only by `lifetime`.
-- `SystemResolver` reads the host's resolver configuration (`/etc/hosts`, nsswitch, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`), and a lookup that times out keeps its blocking-pool thread until the system call returns; a consumer that cannot accept that supplies its own `Resolver`.
+- `SystemResolver` reads the host's resolver configuration (`/etc/hosts`, nsswitch, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`), and a lookup that times out or is cut by a revocation keeps its blocking-pool thread until the system call returns; a consumer that cannot accept that supplies its own `Resolver`.
 - The loop guard covers the listener's port on the accepted local address, loopback addresses and the unspecified address; the host's other interface addresses are not covered.
 - One stalled address can use the whole connect stage: `connect` bounds the stage, not each attempt.
 

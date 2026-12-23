@@ -118,10 +118,12 @@ mod tests {
     async fn unless_fired_never_starts_work_once_fired() {
         let (tx, mut rx) = revocation();
         tx.revoke(RevokeReason::Reclaimed);
-        let mut started = false;
-        let out = rx.unless_fired(async { started = true }).await;
-        assert_eq!(out, Err(RevokeReason::Reclaimed));
-        assert!(!started);
+        for _ in 0..64 {
+            let mut started = false;
+            let out = rx.unless_fired(async { started = true }).await;
+            assert_eq!(out, Err(RevokeReason::Reclaimed));
+            assert!(!started);
+        }
     }
 
     #[tokio::test(start_paused = true)]
