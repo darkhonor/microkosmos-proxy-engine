@@ -461,14 +461,15 @@ pub(crate) async fn forward(
     let Admission {
         ticket,
         capacity_key,
-        revocation,
+        mut revocation,
         route,
     } = admission;
     let slot = match super::service::take_slot(ctx, ticket.clone(), &capacity_key) {
         Ok(slot) => slot,
         Err(resp) => return *resp,
     };
-    let (upstream, chain) = match connect::open(&route, &host, port, &ticket, ctx).await {
+    let opened = connect::open(&route, &host, port, &ticket, &mut revocation, ctx).await;
+    let (upstream, chain) = match opened {
         Ok(opened) => opened,
         Err(r) => return super::service::refuse(ctx, r.stage, r.status, &r.reason),
     };
@@ -528,6 +529,10 @@ pub(crate) async fn forward(
             StatusCode::BAD_REQUEST,
             "too many headers",
         );
+    }
+    if let Err(r) = revocation.unless_fired(std::future::ready(())).await {
+        let r = connect::revoked(ctx, r);
+        return super::service::refuse(ctx, r.stage, r.status, &r.reason);
     }
     ctx.progress.open();
     ctx.record(EventKind::Opened {

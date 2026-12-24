@@ -228,6 +228,11 @@ impl Current {
 
     /// Drives the exchange's client connection; the reason it must be cut, if any.
     fn poll(&mut self, cx: &mut Context<'_>, now: Instant) -> Option<CloseReason> {
+        if !self.clock.ended() {
+            if let Poll::Ready(r) = self.fired.as_mut().poll(cx) {
+                return Some(revoked(r));
+            }
+        }
         if let Some(conn) = self.conn.as_mut() {
             if conn.as_mut().poll(cx).is_ready() {
                 self.conn = None;
@@ -235,9 +240,6 @@ impl Current {
         }
         if self.clock.ended() {
             return None;
-        }
-        if let Poll::Ready(r) = self.fired.as_mut().poll(cx) {
-            return Some(revoked(r));
         }
         if self.clock.lapse(now) {
             cx.waker().wake_by_ref();
@@ -544,21 +546,31 @@ async fn admitted(
     let Admission {
         ticket,
         capacity_key,
-        revocation,
+        mut revocation,
         route,
     } = admission;
     let slot = match take_slot(ctx, ticket.clone(), &capacity_key) {
         Ok(slot) => slot,
         Err(resp) => return *resp,
     };
-    let (mut upstream, chain) = match connect::open(&route, host, port, &ticket, ctx).await {
+    let opened = connect::open(&route, host, port, &ticket, &mut revocation, ctx).await;
+    let (mut upstream, chain) = match opened {
         Ok(opened) => opened,
         Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),
     };
     let (prefix_down, route) = match chain {
         None => (Bytes::new(), RouteKind::Direct),
         Some(proxy) => {
-            match connect::chain_tunnel(&mut upstream, proxy, host, port, &ticket, ctx).await {
+            let chained = connect::chain_tunnel(
+                &mut upstream,
+                proxy,
+                host,
+                port,
+                &ticket,
+                &mut revocation,
+                ctx,
+            );
+            match chained.await {
                 Ok(prefix) => (prefix, RouteKind::Chain),
                 Err(r) => return refuse(ctx, r.stage, r.status, &r.reason),
             }

@@ -158,7 +158,10 @@ pub struct Admission {
     pub ticket: Ticket,
     /// The capacity key to count under.
     pub capacity_key: CapacityKey,
-    /// Fires when the grant is withdrawn.
+    /// Fires when the grant is withdrawn. Before the relay opens, the admission is refused and nothing more is
+    /// sent upstream, though a chained tunnel's `CONNECT` head, with its attribution and credential, may already
+    /// have gone; one that races the open is recorded as `Opened` then `Closed`, with no request byte sent after it.
+    /// After, the relay closes.
     pub revocation: Revocation,
     /// How to reach the target.
     pub route: Route,
@@ -197,7 +200,7 @@ pub trait Resolver: Send + Sync + 'static {
 
 /// Resolves through the operating system via `tokio::net::lookup_host`.
 ///
-/// Residual (C14): the lookup runs on a blocking thread that outlives a timeout, and the
+/// Residual (C14): the lookup runs on a blocking thread that outlives a timeout or a revocation, and the
 /// platform resolver reads host configuration (/etc/hosts, nsswitch, HOSTALIASES, RES_OPTIONS, LOCALDOMAIN).
 pub struct SystemResolver;
 
